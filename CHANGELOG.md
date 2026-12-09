@@ -12,15 +12,15 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `Server.SetMiddleware` and the `HandlerMiddleware` type for wrapping
-  every event handler call. Middleware runs in the handler's goroutine, so it
-  can release resources when the handler returns, recover from panics, or
-  inspect and replace the handler's result. Middleware is also called for events
-  with no registered handler, so it can handle them itself.
-- Added `NoEventListenerError`, returned when an event has no registered
-  handler. Middleware can detect it with `errors.As` to respond differently to
-  unknown events.
-- Added `ArgumentError`, returned when a received event has the wrong number of
+- `Server.SetMiddleware` and the `HandlerMiddleware` type for wrapping every
+  event handler call. Middleware runs in the handler's goroutine, so it can
+  release resources when the handler returns, recover from panics, or inspect
+  and replace the handler's result. Middleware is also called for events with no
+  registered handler, so it can handle them itself.
+- `NoEventListenerError`, returned when an event has no registered handler.
+  Middleware can detect it with `errors.As` to respond differently to unknown
+  events.
+- `ArgumentError`, returned when a received event has the wrong number of
   arguments or an argument cannot be decoded into the handler's parameter type.
   Its message includes the index of the invalid argument (e.g.
   `argument 0: json: cannot unmarshal ...`) or the expected and actual argument
@@ -50,12 +50,12 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `AnonymousChannel` type: a request handler can now return an
+- `AnonymousChannel` type: a request handler can now return an
   `*AnonymousChannel` to open a bidirectional, request-scoped sub-channel over
   the same WebSocket connection.
-- Added `Channel(ctx)` helper to obtain the `*AnonymousChannel` for the current
+- `Channel(ctx)` helper to obtain the `*AnonymousChannel` for the current
   request handler context, creating it lazily on first call.
-- Added example demonstrating anonymous channel usage.
+- Example demonstrating anonymous channel usage.
 
 ### Changed
 
@@ -73,11 +73,11 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `NewClient` and `Client.Bind` for standalone client mode: create a
-  `Client` independent of any `Server`, register handlers before connecting, and
-  call `Bind` to attach a connection. `Bind` can be called again after a
-  disconnect to reconnect while preserving all registered handlers.
-- Added `Channel.Close` method to close a named channel (closes #7).
+- `NewClient` and `Client.Bind` for standalone client mode: create a `Client`
+  independent of any `Server`, register handlers before connecting, and call
+  `Bind` to attach a connection. `Bind` can be called again after a disconnect
+  to reconnect while preserving all registered handlers.
+- `Channel.Close` method to close a named channel (closes #7).
 - `"close"`/`"disconnect"` handlers may now receive an additional `bool`
   parameter indicating whether the close was user-initiated, enabling
   reconnection logic for standalone clients.
@@ -91,8 +91,8 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Fixed
 
-- Fixed `connReqMu` usage to correctly protect `conn` and `ctx` (was incorrectly
-  using `dataMu`).
+- `connReqMu` now correctly protects `conn` and `ctx` (was incorrectly using
+  `dataMu`).
 - The `"open"`/`"connect"` event now fires synchronously inside `Bind` before
   the goroutine starts to read inbound messages, ensuring event handlers added
   in `"open"` do not miss any messages.
@@ -101,7 +101,7 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `gorilla/websocket` adapter module.
+- `gorilla/websocket` adapter module.
 
 ### Changed
 
@@ -112,8 +112,8 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added support for remote cancellation signals (ws-wrapper v4 support).
-- Added substantial test coverage.
+- Support for remote cancellation signals (ws-wrapper v4 support).
+- Substantial test coverage.
 
 ### Changed
 
@@ -124,8 +124,8 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Fixed
 
-- Fixed a rare race condition while client connections read messages.
-- Fixed `Message.ResponseJSError` JSON parsing.
+- A rare race condition while client connections read messages.
+- `Message.ResponseJSError` JSON parsing.
 
 ## [1.3.0] - 2025-10-02
 
@@ -138,14 +138,14 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Fixed
 
-- Fixed a bug in `ClientError.Error()`.
+- A bug in `ClientError.Error()`.
 
 ## [1.2.0] - 2025-05-02
 
 ### Added
 
-- Added `Message.Processed`, a Go channel closed after a message is processed
-  (useful for timing/synchronizing handler execution).
+- `Message.Processed`, a Go channel closed after a message is processed (useful
+  for timing/synchronizing handler execution).
 
 ### Changed
 
@@ -160,8 +160,7 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `ClientFromContext` helper to return `*Client` from event-handler
-  contexts.
+- `ClientFromContext` helper to return `*Client` from event-handler contexts.
 
 ### Changed
 
