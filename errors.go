@@ -31,7 +31,7 @@ func (e ChannelClosedError) Error() string {
 	if e.Channel == "" {
 		return "channel is closed"
 	}
-	return fmt.Sprintf("channel '%s' is closed", e.Channel)
+	return fmt.Sprintf("channel %q is closed", e.Channel)
 }
 
 // NoEventListenerError indicates that an event was received for which no event
@@ -48,13 +48,39 @@ type NoEventListenerError struct {
 func (e NoEventListenerError) Error() string {
 	if e.AnonymousChannel != 0 {
 		return fmt.Sprintf(
-			"no event listener for '%s' on anonymous channel %d",
+			"no event listener for %q on anonymous channel %d",
 			e.Event, e.AnonymousChannel,
 		)
 	} else if e.Channel == "" {
-		return fmt.Sprintf("no event listener for '%s'", e.Event)
+		return fmt.Sprintf("no event listener for %q", e.Event)
 	}
 	return fmt.Sprintf(
-		"no event listener for '%s' on channel '%s'", e.Event, e.Channel,
+		"no event listener for %q on channel %q", e.Event, e.Channel,
 	)
+}
+
+// ArgumentError indicates that the arguments of a received event could not be
+// passed to its handler: either the number of arguments is wrong, or an
+// argument could not be decoded from JSON into the handler's parameter type.
+// When middleware is set, it is returned by the [NextFunc] passed to
+// [HandlerMiddleware]; use [errors.As] to detect it, e.g. to respond to invalid
+// arguments differently than to errors returned by the handler.
+type ArgumentError struct {
+	// Index is the index of the argument that could not be decoded, not
+	// counting the event name, or -1 if the number of arguments is wrong.
+	Index int
+	Err   error // the underlying error, e.g. from [encoding/json.Unmarshal]
+}
+
+// Error returns the error message as a string.
+func (e ArgumentError) Error() string {
+	if e.Index < 0 {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("argument %d: %v", e.Index, e.Err)
+}
+
+// Unwrap returns the underlying error.
+func (e ArgumentError) Unwrap() error {
+	return e.Err
 }

@@ -104,7 +104,20 @@ func TestCallHandler(t *testing.T) {
 				return s, nil
 			},
 			Arguments: []any{"string"},
-			Error:     fmt.Errorf("incorrect number of arguments"),
+			Error: fmt.Errorf(
+				"incorrect number of arguments: expected 2, got 1",
+			),
+		},
+		{
+			Name: "Argument cannot be decoded",
+			Handler: func(ctx context.Context, s string, i int) (string, error) {
+				return s, nil
+			},
+			Arguments: []any{"string", "not an int"},
+			Error: ArgumentError{
+				Index: 1,
+				Err:   json.Unmarshal([]byte(`"not an int"`), new(int)),
+			},
 		},
 		{
 			Name: "Too many return values",

@@ -261,6 +261,55 @@ func TestSetMiddlewareNoHandler(t *testing.T) {
 	conn.Close(StatusNormalClosure, "done")
 }
 
+// TestSetMiddlewareArgumentError verifies that next returns an ArgumentError
+// when an event's arguments cannot be passed to the handler, so middleware can
+// respond differently to invalid arguments.
+func TestSetMiddlewareArgumentError(t *testing.T) {
+	server := NewServer()
+	conn := newMockConn()
+
+	server.SetMiddleware(func(
+		ctx context.Context, channel, eventName string, next NextFunc,
+	) (any, error) {
+		res, err := next(ctx)
+		var argErr ArgumentError
+		if errors.As(err, &argErr) {
+			return nil, fmt.Errorf("bad request (argument %d)", argErr.Index)
+		}
+		return res, err
+	})
+
+	server.On("add", func(a, b int) (int, error) {
+		return a + b, nil
+	})
+
+	if err := server.Accept(conn); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		args []json.RawMessage
+		exp  string
+	}{
+		{[]json.RawMessage{[]byte(`1`)}, "bad request (argument -1)"},
+		{[]json.RawMessage{[]byte(`1`), []byte(`"two"`)}, "bad request (argument 1)"},
+	} {
+		reqID := i + 1
+		conn.send(Message{
+			RequestID: &reqID,
+			Arguments: append([]json.RawMessage{[]byte(`"add"`)}, tc.args...),
+		})
+		resp := conn.waitWritten(t, time.Second)
+		if exp := map[string]any{
+			"message": tc.exp,
+		}; !reflect.DeepEqual(exp, resp.ResponseError) {
+			t.Fatalf("expected error %v, got %v", exp, resp.ResponseError)
+		}
+	}
+
+	conn.Close(StatusNormalClosure, "done")
+}
+
 // TestSetMiddlewareRecoversPanic verifies that middleware runs in the
 // handler's goroutine and can therefore recover from a handler panic.
 func TestSetMiddlewareRecoversPanic(t *testing.T) {

@@ -281,7 +281,7 @@ func TestResponseJSErrorUnmarshal(t *testing.T) {
 		t.Error("expected no response data")
 	}
 	if exp := "some error string"; err == nil || err.Error() != exp {
-		t.Errorf("expected error '%v', got '%v'", exp, err)
+		t.Errorf("expected error %q, got %v", exp, err)
 	}
 
 	// When "_" is falsy but `e` is an object we cannot parse
@@ -299,7 +299,7 @@ func TestResponseJSErrorUnmarshal(t *testing.T) {
 		t.Error("expected no response data")
 	}
 	if exp := "response error is not a string"; err == nil || err.Error() != exp {
-		t.Errorf("expected error '%v', got '%v'", exp, err)
+		t.Errorf("expected error %q, got %v", exp, err)
 	}
 }
 

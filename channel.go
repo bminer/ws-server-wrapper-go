@@ -133,7 +133,7 @@ func (ch *ClientChannel) Emit(ctx context.Context, arguments ...any) error {
 	}
 	if ch.name == "" && IsReservedEvent(eventName) {
 		return fmt.Errorf(
-			"cannot emit reserved event '%s' on main channel", eventName,
+			"cannot emit reserved event %q on main channel", eventName,
 		)
 	}
 	return c.sendEvent(ctx, ch.name, 0, arguments...)
@@ -155,7 +155,7 @@ func (ch *ClientChannel) Request(
 	}
 	if ch.name == "" && IsReservedEvent(eventName) {
 		return nil, fmt.Errorf(
-			"cannot emit reserved event '%s' on main channel", eventName,
+			"cannot emit reserved event %q on main channel", eventName,
 		)
 	}
 	return c.sendRequest(ctx, ch.name, 0, arguments...)
@@ -263,7 +263,7 @@ func (c *ServerChannel) Emit(ctx context.Context, arguments ...any) error {
 		return err
 	}
 	if c.name == "" && IsReservedEvent(eventName) {
-		return fmt.Errorf("cannot emit reserved event '%s' on main channel", eventName)
+		return fmt.Errorf("cannot emit reserved event %q on main channel", eventName)
 	}
 
 	// Make a copy of connected clients while we have the lock

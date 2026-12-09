@@ -68,7 +68,8 @@ type HandlerContextFunc func(
 
 // NextFunc calls the next [HandlerMiddleware] in the chain or, for the last
 // middleware, the event handler itself. It returns the handler's result and
-// error, or a [NoEventListenerError] if no handler is registered for the event.
+// error, a [NoEventListenerError] if no handler is registered for the event, or
+// an [ArgumentError] if the event's arguments cannot be passed to the handler.
 type NextFunc func(ctx context.Context) (any, error)
 
 // HandlerMiddleware wraps every event handler call on a [Server]. channel is
@@ -89,6 +90,8 @@ type NextFunc func(ctx context.Context) (any, error)
 // can handle them itself. In that case, next returns a [NoEventListenerError],
 // which middleware can detect with [errors.As] to respond differently to
 // unknown events (much like a "404 Not Found" handler in an HTTP router).
+// Similarly, if the event's arguments cannot be passed to the handler, next
+// returns an [ArgumentError] (much like "400 Bad Request").
 //
 // When a request handler returns the *[AnonymousChannel] obtained from
 // [Channel], middleware must return that exact pointer as the result for the
@@ -146,7 +149,10 @@ func callHandler(
 		argOffset = 1
 	}
 	if len(arguments) != numIn-argOffset {
-		return nil, errors.New("incorrect number of arguments")
+		return nil, ArgumentError{Index: -1, Err: fmt.Errorf(
+			"incorrect number of arguments: expected %d, got %d",
+			numIn-argOffset, len(arguments),
+		)}
 	}
 
 	// Ensure handler has the correct return values
@@ -174,7 +180,7 @@ func callHandler(
 		argV := reflect.New(paramT)
 		err = json.Unmarshal(arguments[i], argV.Interface())
 		if err != nil {
-			return nil, err
+			return nil, ArgumentError{Index: i, Err: err}
 		}
 		ins[argOffset+i] = argV.Elem()
 	}
@@ -301,7 +307,7 @@ func checkHandler(channel, eventName string, handler any) error {
 			_, ok := handler.(OpenHandler)
 			if !ok {
 				return fmt.Errorf(
-					"handler '%s' must be func(*Client)", eventName,
+					"handler %q must be func(*Client)", eventName,
 				)
 			}
 			return nil
@@ -309,7 +315,7 @@ func checkHandler(channel, eventName string, handler any) error {
 			_, ok := handler.(ErrorHandler)
 			if !ok {
 				return fmt.Errorf(
-					"handler '%s' must be func(*Client, error)", eventName,
+					"handler %q must be func(*Client, error)", eventName,
 				)
 			}
 			return nil
@@ -317,7 +323,7 @@ func checkHandler(channel, eventName string, handler any) error {
 			_, ok := handler.(MessageHandler)
 			if !ok {
 				return fmt.Errorf(
-					"handler '%s' must be func(*Client, Message)", eventName,
+					"handler %q must be func(*Client, Message)", eventName,
 				)
 			}
 			return nil
@@ -328,7 +334,7 @@ func checkHandler(channel, eventName string, handler any) error {
 			_, ok2 := handler.(CloseHandlerOld)
 			if !ok1 && !ok2 {
 				return fmt.Errorf(
-					"handler '%s' must be func(*Client, StatusCode, string, bool)",
+					"handler %q must be func(*Client, StatusCode, string, bool)",
 					eventName,
 				)
 			}

@@ -19,6 +19,15 @@ Current ws-wrapper compatibility: **v4.3**.
 - Added `NoEventListenerError`, returned when an event has no registered
   handler. Middleware can detect it with `errors.As` to respond differently to
   unknown events.
+- Added `ArgumentError`, returned when a received event has the wrong number of
+  arguments or an argument cannot be decoded into the handler's parameter type.
+  Its message includes the index of the invalid argument (e.g. `argument 0:
+  json: cannot unmarshal ...`) or the expected and actual argument counts.
+
+### Changed
+
+- Error messages now quote names with double quotes instead of single quotes,
+  e.g. `no event listener for "foo"` instead of `no event listener for 'foo'`.
 
 ### Deprecated
 
