@@ -34,27 +34,23 @@ type ClientChannel struct {
 // handler must be a function with arbitrary parameters, but it must return
 // one or two values: a request result and an error. The request result is
 // optional and may be of any type, but the error is required and must implement
-// the error interface. When the event handler is called, the arguments of the
-// event are converted to the types expected by handler. If an argument is not
-// convertible to its parameter type (see reflect.Type.ConvertibleTo), the
-// handler is not called and an error is returned to the client; however, there
-// are some notable exceptions to this rule:
-//
-//   - if the argument is a `nil` interface type and the parameter is a type
-//     that can accept `nil`, then `nil` is supplied as the argument
-//
-//   - if the parameter is a pointer type, the address of the argument will be
-//     taken after type conversion
-//
-//   - if the argument and parameters are slices of convertible types, each
-//     element in the slice will be converted into a new slice and supplied as
-//     the argument
+// the error interface. When the event handler is called, each argument of the
+// event is decoded from JSON into the type of the corresponding handler
+// parameter, as if by [encoding/json.Unmarshal]. If the number of arguments
+// does not match the number of parameters, or an argument cannot be decoded,
+// the handler is not called and an [ArgumentError] is returned (to middleware,
+// if any, and then as the response if the event is a request).
 //
 // Optionally, the handler can provide an additional parameter for the
 // context.Context of the request. Call ClientFromContext(ctx) to return the
 // *Client object for the client that emitted the event.
 //
-// There are also reserved events can occur on the main channel of a client:
+// There are also reserved events that can occur on the main channel of a
+// client:
+//
+//   - "open" or "connect" - called when [Client.Bind] attaches a connection,
+//     before any inbound messages are read. The handler has the form
+//     `func(*Client)`
 //
 //   - "error" - called when an error occurs on the client. The handler is
 //     passed the error as a single argument and has the form

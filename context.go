@@ -23,6 +23,11 @@ type anonChannelKey struct{}
 // Channel returns the *AnonymousChannel for the current request handler
 // context, creating it lazily on the first call. It returns nil if called
 // outside of a request handler.
+//
+// Channel must only be called from the goroutine running the request handler
+// (or its middleware), not from other goroutines the handler starts. To use the
+// anonymous channel from another goroutine, call Channel in the handler and pass
+// the returned *AnonymousChannel to that goroutine.
 func Channel(ctx context.Context) *AnonymousChannel {
 	factory, _ := ctx.Value(anonChannelKey{}).(func() *AnonymousChannel)
 	if factory == nil {

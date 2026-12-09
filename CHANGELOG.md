@@ -45,6 +45,8 @@ Current ws-wrapper compatibility: **v4.3**.
 - Reserved events (e.g. `close`) received on the main channel are now rejected.
   Previously, the remote end could send them as ordinary events, consuming
   reserved event handlers registered with `Once` so they never fired.
+- The `ClientChannel.On` documentation now describes how arguments are decoded
+  from JSON; added documentation for `"open"`/`"connect"` events.
 
 ## [1.7.0] - 2026-05-06
 

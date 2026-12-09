@@ -121,11 +121,10 @@ func (ch *AnonymousChannel) Request(
 	if c == nil {
 		return nil, ChannelClosedError{Channel: strconv.Itoa(ch.id)}
 	}
-	eventName, err := checkEventName(arguments)
+	_, err := checkEventName(arguments)
 	if err != nil {
 		return nil, err
 	}
-	_ = eventName
 	return c.sendRequest(ctx, "", ch.id, arguments...)
 }
 
