@@ -720,11 +720,14 @@ func (c *Client) handleEvent(
 	}
 	c.handlersMu.Unlock()
 
-	// Get handlerCtxFunc and try to use server handlers for regular channels.
+	// Get handlerCtxFunc and middleware and try to use server handlers for
+	// regular channels.
 	var handlerCtxFunc HandlerContextFunc
+	var middleware HandlerMiddleware
 	if c.server != nil {
 		c.server.handlersMu.Lock()
 		handlerCtxFunc = c.server.handlerCtxFunc
+		middleware = c.server.middleware
 		if msg.AnonymousChannel == 0 && handler == nil {
 			handler, ok = c.server.handlersOnce[handlerID]
 			if ok {
@@ -736,38 +739,32 @@ func (c *Client) handleEvent(
 		c.server.handlersMu.Unlock()
 	}
 
-	// Handle missing handler
+	// Handle missing handler. If there is middleware, it is still called and
+	// next returns errNoHandler, so middleware can handle the event itself.
+	var errNoHandler error
 	if handler == nil {
-		defer close(msg.processed)
-		var err error
-		if msg.AnonymousChannel != 0 {
-			err = fmt.Errorf(
-				"no event listener for '%s' on anonymous channel %d",
-				eventName, msg.AnonymousChannel,
-			)
-		} else if msg.Channel == "" {
-			// msg.Channel is "" for the main (unnamed) channel
-			err = fmt.Errorf("no event listener for '%s'", eventName)
-		} else {
-			err = fmt.Errorf(
-				"no event listener for '%s' on channel '%s'",
-				eventName, msg.Channel,
-			)
+		errNoHandler = NoEventListenerError{
+			Channel:          msg.Channel,
+			AnonymousChannel: msg.AnonymousChannel,
+			Event:            eventName,
 		}
-		if msg.RequestID != nil {
-			return c.sendReject(ctx, msg.RequestID, err)
+		if middleware == nil {
+			defer close(msg.processed)
+			if msg.RequestID != nil {
+				return c.sendReject(ctx, msg.RequestID, errNoHandler)
+			}
+			return nil
 		}
-		return nil
 	}
 
 	// Wrap context for handler execution
+	handlerChanName := msg.Channel
+	if msg.AnonymousChannel != 0 {
+		handlerChanName = strconv.Itoa(msg.AnonymousChannel)
+	}
 	handlerCtx := ctx
 	if handlerCtxFunc != nil {
-		handlerCtxChanName := msg.Channel
-		if msg.AnonymousChannel != 0 {
-			handlerCtxChanName = strconv.Itoa(msg.AnonymousChannel)
-		}
-		handlerCtx = handlerCtxFunc(handlerCtx, handlerCtxChanName, eventName)
+		handlerCtx = handlerCtxFunc(handlerCtx, handlerChanName, eventName)
 	}
 	// For inbound requests, create a request-specific cancellable context and
 	// inject the anonymous channel factory, so handlers can call Channel(ctx).
@@ -796,7 +793,29 @@ func (c *Client) handleEvent(
 	// Launch event handler in its own goroutine
 	go func() {
 		defer close(msg.processed)
-		result, err := callHandler(handlerCtx, handler, msg.HandlerArguments())
+		var (
+			result any
+			err    error
+		)
+		if middleware != nil {
+			result, err = middleware(
+				handlerCtx,
+				handlerChanName,
+				eventName,
+				func(handlerCtx context.Context) (any, error) {
+					if handler == nil {
+						return nil, errNoHandler
+					}
+					return callHandler(
+						handlerCtx, handler, msg.HandlerArguments(),
+					)
+				},
+			)
+		} else {
+			result, err = callHandler(
+				handlerCtx, handler, msg.HandlerArguments(),
+			)
+		}
 		// We are done running the handler, so cancel the handler context
 		if cancel != nil {
 			cancel(context.Canceled)

@@ -160,6 +160,32 @@ wsServer.On("open", func(c *wrapper.Client) {
 })
 ```
 
+## Middleware
+
+Middleware wraps every event handler. Each one calls `next` to run the rest of
+the chain, so it can change the handler's context, run code after the handler
+returns, or change the result:
+
+```go
+func timeout(
+    ctx context.Context, channel, eventName string, next wrapper.NextFunc,
+) (any, error) {
+    ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+    defer cancel()
+    return next(ctx)
+}
+
+// logging is another middleware; see the full example linked below
+wsServer.SetMiddleware(logging, timeout)
+```
+
+Middleware runs in the order given: `logging` runs first and calls `timeout`,
+which calls the handler. Code after `next` runs in reverse order, so `logging`
+finishes last. Each call to `SetMiddleware` replaces the previous middleware.
+See the
+[`SetMiddleware` example](https://pkg.go.dev/github.com/bminer/ws-server-wrapper-go#example-Server.SetMiddleware)
+for the full code.
+
 ## Custom Adapters
 
 Adapters wrap a WebSocket connection from any library into the `Conn` interface.

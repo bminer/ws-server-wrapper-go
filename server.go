@@ -33,6 +33,7 @@
 package wrapper
 
 import (
+	"context"
 	"fmt"
 	"sync"
 )
@@ -51,6 +52,7 @@ type Server struct {
 	handlers       map[handlerName]any
 	handlersOnce   map[handlerName]any
 	handlerCtxFunc HandlerContextFunc
+	middleware     HandlerMiddleware // chained middleware; nil if none
 }
 
 // NewServer creates a new server.
@@ -124,11 +126,70 @@ func (s *Server) Of(name string) *ServerChannel {
 
 // SetHandlerContext sets the handler context function. This function is called
 // before every event handler is called and is used to modify the context
-// passed to every event handler. It can be used to implement timeouts for
-// individual event handlers, for example.
+// passed to every event handler.
+//
+// Deprecated: Use [Server.SetMiddleware] instead, which can release resources
+// (e.g. by calling a [context.CancelFunc]) after the handler returns. If both
+// are set, the handler context function is applied before any middleware.
 func (s *Server) SetHandlerContext(f HandlerContextFunc) {
 	s.handlersMu.Lock()
 	s.handlerCtxFunc = f
+	s.handlersMu.Unlock()
+}
+
+// SetMiddleware sets the middleware that wraps every event handler call,
+// replacing any previously set middleware. Middleware runs in the order given:
+// mw[0] is the outermost and calls mw[1], and so on, until the last middleware
+// calls the event handler. Calling SetMiddleware with no arguments removes all
+// middleware. See [HandlerMiddleware] for details.
+//
+// SetMiddleware may be called while the server is running. The new middleware
+// applies to handlers dispatched after SetMiddleware returns; handlers that
+// are already running are unaffected.
+//
+// For example, to give each event handler a 30 second timeout:
+//
+//	server.SetMiddleware(func(
+//		ctx context.Context, channel, eventName string, next wrapper.NextFunc,
+//	) (any, error) {
+//		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+//		defer cancel()
+//		return next(ctx)
+//	})
+func (s *Server) SetMiddleware(mw ...HandlerMiddleware) {
+	// Copy mw, skipping nil entries, so later changes to the caller's slice
+	// do not affect the chain
+	list := make([]HandlerMiddleware, 0, len(mw))
+	for _, m := range mw {
+		if m != nil {
+			list = append(list, m)
+		}
+	}
+	mw = list
+
+	// Combine middleware into a single HandlerMiddleware
+	var chain HandlerMiddleware
+	switch len(mw) {
+	case 0:
+		// chain = nil
+	case 1:
+		chain = mw[0]
+	default:
+		chain = func(
+			ctx context.Context, channel, eventName string, next NextFunc,
+		) (any, error) {
+			// Wrap next from the innermost middleware to the outermost
+			for i := len(mw) - 1; i >= 0; i-- {
+				m, inner := mw[i], next
+				next = func(ctx context.Context) (any, error) {
+					return m(ctx, channel, eventName, inner)
+				}
+			}
+			return next(ctx)
+		}
+	}
+	s.handlersMu.Lock()
+	s.middleware = chain
 	s.handlersMu.Unlock()
 }
 

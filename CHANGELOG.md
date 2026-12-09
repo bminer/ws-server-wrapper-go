@@ -9,6 +9,26 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ## [Unreleased]
 
+### Added
+
+- Added `Server.SetMiddleware` and the `HandlerMiddleware` type for wrapping
+  every event handler call. Middleware runs in the handler's goroutine, so it
+  can release resources when the handler returns, recover from panics, or
+  inspect and replace the handler's result. Middleware is also called for
+  events with no registered handler, so it can handle them itself.
+- Added `NoEventListenerError`, returned when an event has no registered
+  handler. Middleware can detect it with `errors.As` to respond differently to
+  unknown events.
+
+### Deprecated
+
+- `Server.SetHandlerContext` and `HandlerContextFunc` are deprecated in favor of
+  `Server.SetMiddleware`. A `HandlerContextFunc` cannot release resources when
+  the handler returns, so contexts created with `context.WithTimeout` or
+  `context.WithCancel` leak until they expire or the connection closes. This
+  reverses the reasoning behind the 1.4.0 change that removed its `CancelFunc`
+  return value.
+
 ## [1.7.0] - 2026-05-06
 
 ### Added

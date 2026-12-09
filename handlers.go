@@ -55,11 +55,50 @@ var contextType = reflect.TypeFor[context.Context]()
 
 // HandlerContextFunc is a function that can modify the context passed to every
 // registered event handler before it is called.
+//
+// Deprecated: Use [HandlerMiddleware] instead. A HandlerContextFunc has no way
+// to release resources when the handler returns, so a context created with
+// [context.WithTimeout] or [context.WithCancel] leaks until it expires or the
+// connection closes.
 type HandlerContextFunc func(
 	ctx context.Context,
 	channel string,
 	eventName string,
 ) context.Context
+
+// NextFunc calls the next [HandlerMiddleware] in the chain or, for the last
+// middleware, the event handler itself. It returns the handler's result and
+// error, or a [NoEventListenerError] if no handler is registered for the event.
+type NextFunc func(ctx context.Context) (any, error)
+
+// HandlerMiddleware wraps every event handler call on a [Server]. channel is
+// the channel name ("" for the main channel, or the numeric ID for an anonymous
+// channel) and eventName is the name of the event being handled. Middleware
+// runs in the same goroutine as the handler, so it can modify the handler's
+// context, run code after the handler returns (e.g. `defer cancel()`), recover
+// from panics, or inspect and replace the handler's result and error.
+//
+// Middleware must call next synchronously and at most once. Once the
+// middleware returns, the handler's context is cancelled and, for requests, the
+// response is sent. If middleware does not call next, neither subsequent
+// middleware nor the event handler is called. For requests, the returned
+// result and error are sent as the response; for events that are not requests,
+// they are ignored.
+//
+// Middleware is also called for events that have no registered handler, so it
+// can handle them itself. In that case, next returns a [NoEventListenerError],
+// which middleware can detect with [errors.As] to respond differently to
+// unknown events (much like a "404 Not Found" handler in an HTTP router).
+//
+// When a request handler returns the *[AnonymousChannel] obtained from
+// [Channel], middleware must return that exact pointer as the result for the
+// anonymous channel to be opened.
+type HandlerMiddleware func(
+	ctx context.Context,
+	channel string,
+	eventName string,
+	next NextFunc,
+) (any, error)
 
 // OpenHandler is the function signature for "open"/"connect" event handlers
 // registered on the main channel of a [Server] or [Client].

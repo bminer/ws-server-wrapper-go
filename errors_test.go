@@ -14,6 +14,27 @@ func TestChannelClosedErrorMessage(t *testing.T) {
 	}
 }
 
+func TestNoEventListenerErrorMessage(t *testing.T) {
+	for _, tc := range []struct {
+		err NoEventListenerError
+		exp string
+	}{
+		{NoEventListenerError{Event: "foo"}, "no event listener for 'foo'"},
+		{
+			NoEventListenerError{Channel: "io", Event: "foo"},
+			"no event listener for 'foo' on channel 'io'",
+		},
+		{
+			NoEventListenerError{AnonymousChannel: 3, Event: "foo"},
+			"no event listener for 'foo' on anonymous channel 3",
+		},
+	} {
+		if got := tc.err.Error(); got != tc.exp {
+			t.Errorf("expected %q, got %q", tc.exp, got)
+		}
+	}
+}
+
 func TestClientErrorUnwrap(t *testing.T) {
 	inner := errors.New("boom")
 	err := ClientError{error: inner}

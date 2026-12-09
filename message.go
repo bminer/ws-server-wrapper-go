@@ -208,9 +208,12 @@ func (m Message) LogValue() slog.Value {
 	return slog.GroupValue(attrs...)
 }
 
-// Processed returns a channel that is closed when the message is done being
-// processed. This can be used by a "message" handler to measure message
-// processing time.
+// Processed returns a channel that is closed once a [Client] has finished
+// processing this inbound message. For an event, this is after its handler
+// returns; for a request, after its handler returns and the response is sent.
+// To time event handlers, use [Server.SetMiddleware].
+//
+// Processed returns nil for a Message that was not received by a [Client].
 func (m Message) Processed() <-chan struct{} {
 	return m.processed
 }
