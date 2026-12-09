@@ -4,19 +4,23 @@ A lightweight Go WebSocket library that implements the
 [ws-wrapper](https://github.com/bminer/ws-wrapper) protocol. It wraps any
 WebSocket transport and adds named events, request/response (RPC), and channels
 on top — enabling seamless communication between Go clients/servers, and
-[ws-wrapper](https://github.com/bminer/ws-wrapper) JavaScript clients/servers (browser
-or Node.js).
+[ws-wrapper](https://github.com/bminer/ws-wrapper) JavaScript clients/servers
+(browser or Node.js).
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/bminer/ws-server-wrapper-go.svg)](https://pkg.go.dev/github.com/bminer/ws-server-wrapper-go)
 
 Features:
 
 - **Named events** — emit an event on one end, handle it on the other
-- **Request / response** — send a request; the handler's return value is sent back as the response
+- **Request / response** — send a request; the handler's return value is sent
+  back as the response
 - **Channels** — logically namespace events over a single WebSocket connection
 - **Bi-directionality** — the server can also request data from clients
-- **Go client** — dial out to any ws-wrapper server with `NewClient` / `Bind`; supports reconnection
-- **Pluggable transports** — use any WebSocket library you want by implementing the `Conn` interface (see [Custom Adapters](#custom-adapters) for supported libraries). This library by itself has no dependencies.
+- **Go client** — dial out to any ws-wrapper server with `NewClient` / `Bind`;
+  supports reconnection
+- **Pluggable transports** — use any WebSocket library you want by implementing
+  the `Conn` interface (see [Custom Adapters](#custom-adapters) for supported
+  libraries). This library by itself has no dependencies.
 
 ## Install
 
@@ -24,7 +28,8 @@ Features:
 go get github.com/bminer/ws-server-wrapper-go
 ```
 
-Then, install the WebSocket library of your choice along with its corresponding adapter:
+Then, install the WebSocket library of your choice along with its corresponding
+adapter:
 
 ```
 go get github.com/coder/websocket
@@ -149,8 +154,8 @@ a context that is cancelled when the channel closes or is aborted.
 
 ## Per-Client Handlers
 
-Register handlers on an individual `*Client`.
-They take precedence over server-level handlers for that client:
+Register handlers on an individual `*Client`. They take precedence over
+server-level handlers for that client:
 
 ```go
 wsServer.On("open", func(c *wrapper.Client) {
@@ -190,9 +195,9 @@ for the full code.
 
 Adapters wrap a WebSocket connection from any library into the `Conn` interface.
 
-| Adapter module | Library |
-|---|---|
-| `github.com/bminer/ws-server-wrapper-go/adapters/coder` | [coder/websocket](https://github.com/coder/websocket) |
+| Adapter module                                            | Library                                                   |
+| --------------------------------------------------------- | --------------------------------------------------------- |
+| `github.com/bminer/ws-server-wrapper-go/adapters/coder`   | [coder/websocket](https://github.com/coder/websocket)     |
 | `github.com/bminer/ws-server-wrapper-go/adapters/gorilla` | [gorilla/websocket](https://github.com/gorilla/websocket) |
 
 Each adapter is a separate Go module, so you only download the one you need.
@@ -200,7 +205,7 @@ Each adapter is a separate Go module, so you only download the one you need.
 ## Client Mode
 
 Use `NewClient` and `Bind` to act as a WebSocket client that speaks the
-ws-wrapper protocol. Register all handlers *before* calling `Bind` so that no
+ws-wrapper protocol. Register all handlers _before_ calling `Bind` so that no
 inbound message can arrive before a handler is in place:
 
 ```go
@@ -224,8 +229,8 @@ conn, _ := websocket.Dial(ctx, "ws://example.com/ws", nil)
 client.Bind(coder.Wrap(conn))
 ```
 
-If you don't need an `"open"` handler and just want a quick one-liner, pass
-the connection directly:
+If you don't need an `"open"` handler and just want a quick one-liner, pass the
+connection directly:
 
 ```go
 client := wrapper.NewClient(coder.Wrap(conn))
@@ -260,9 +265,12 @@ conn, _ := websocket.Dial(ctx, "ws://example.com/ws", nil)
 client.Bind(coder.Wrap(conn))
 ```
 
-The `userClosed` parameter is `true` only when `client.Close()` is called explicitly by your own code.
+The `userClosed` parameter is `true` only when `client.Close()` is called
+explicitly by your own code.
 
 ## See Also
 
-- [ws-wrapper](https://github.com/bminer/ws-wrapper) — the original JavaScript client/server library
-- [ws-server-wrapper](https://github.com/bminer/ws-server-wrapper) – Node.js ws-wrapper server with more features
+- [ws-wrapper](https://github.com/bminer/ws-wrapper) — the original JavaScript
+  client/server library
+- [ws-server-wrapper](https://github.com/bminer/ws-server-wrapper) – Node.js
+  ws-wrapper server with more features

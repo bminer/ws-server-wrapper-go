@@ -3,7 +3,8 @@
 All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+and this project adheres to
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Current ws-wrapper compatibility: **v4.3**.
 
@@ -14,15 +15,16 @@ Current ws-wrapper compatibility: **v4.3**.
 - Added `Server.SetMiddleware` and the `HandlerMiddleware` type for wrapping
   every event handler call. Middleware runs in the handler's goroutine, so it
   can release resources when the handler returns, recover from panics, or
-  inspect and replace the handler's result. Middleware is also called for
-  events with no registered handler, so it can handle them itself.
+  inspect and replace the handler's result. Middleware is also called for events
+  with no registered handler, so it can handle them itself.
 - Added `NoEventListenerError`, returned when an event has no registered
   handler. Middleware can detect it with `errors.As` to respond differently to
   unknown events.
 - Added `ArgumentError`, returned when a received event has the wrong number of
   arguments or an argument cannot be decoded into the handler's parameter type.
-  Its message includes the index of the invalid argument (e.g. `argument 0:
-  json: cannot unmarshal ...`) or the expected and actual argument counts.
+  Its message includes the index of the invalid argument (e.g.
+  `argument 0: json: cannot unmarshal ...`) or the expected and actual argument
+  counts.
 
 ### Changed
 
@@ -48,34 +50,52 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `AnonymousChannel` type: a request handler can now return an `*AnonymousChannel` to open a bidirectional, request-scoped sub-channel over the same WebSocket connection.
-- Added `Channel(ctx)` helper to obtain the `*AnonymousChannel` for the current request handler context, creating it lazily on first call.
+- Added `AnonymousChannel` type: a request handler can now return an
+  `*AnonymousChannel` to open a bidirectional, request-scoped sub-channel over
+  the same WebSocket connection.
+- Added `Channel(ctx)` helper to obtain the `*AnonymousChannel` for the current
+  request handler context, creating it lazily on first call.
 - Added example demonstrating anonymous channel usage.
 
 ### Changed
 
-- `ClientKey` context key has been removed. `ClientFromContext` still works as before; code that referenced `wrapper.ClientKey` directly should be updated to use `ClientFromContext` instead.
-- `Message` gained an `AnonymousChannel` field (`"h"` JSON key) for the anonymous channel protocol.
-- `Message.CancelCause` no longer requires a non-nil `RequestID`; it now also handles anonymous channel abort messages (`{h, x}`).
-- `Message.LogValue` updated to log anonymous-channel-specific fields (`anonCh`, `anonChCreated`) for the new message types.
+- `ClientKey` context key has been removed. `ClientFromContext` still works as
+  before; code that referenced `wrapper.ClientKey` directly should be updated to
+  use `ClientFromContext` instead.
+- `Message` gained an `AnonymousChannel` field (`"h"` JSON key) for the
+  anonymous channel protocol.
+- `Message.CancelCause` no longer requires a non-nil `RequestID`; it now also
+  handles anonymous channel abort messages (`{h, x}`).
+- `Message.LogValue` updated to log anonymous-channel-specific fields (`anonCh`,
+  `anonChCreated`) for the new message types.
 
 ## [1.6.0] - 2026-04-23
 
 ### Added
 
-- Added `NewClient` and `Client.Bind` for standalone client mode: create a `Client` independent of any `Server`, register handlers before connecting, and call `Bind` to attach a connection. `Bind` can be called again after a disconnect to reconnect while preserving all registered handlers.
+- Added `NewClient` and `Client.Bind` for standalone client mode: create a
+  `Client` independent of any `Server`, register handlers before connecting, and
+  call `Bind` to attach a connection. `Bind` can be called again after a
+  disconnect to reconnect while preserving all registered handlers.
 - Added `Channel.Close` method to close a named channel (closes #7).
-- `"close"`/`"disconnect"` handlers may now receive an additional `bool` parameter indicating whether the close was user-initiated, enabling reconnection logic for standalone clients.
-- When a request's `context.Context` is cancelled, a cancellation message is now sent to the remote peer (closes #9).
+- `"close"`/`"disconnect"` handlers may now receive an additional `bool`
+  parameter indicating whether the close was user-initiated, enabling
+  reconnection logic for standalone clients.
+- When a request's `context.Context` is cancelled, a cancellation message is now
+  sent to the remote peer (closes #9).
 
 ### Changed
 
-- Request tracking (request ID, mutex, response channels) moved from `Server` to `Client`, eliminating cross-client lock contention.
+- Request tracking (request ID, mutex, response channels) moved from `Server` to
+  `Client`, eliminating cross-client lock contention.
 
 ### Fixed
 
-- Fixed `connReqMu` usage to correctly protect `conn` and `ctx` (was incorrectly using `dataMu`).
-- The `"open"`/`"connect"` event now fires synchronously inside `Bind` before the goroutine starts to read inbound messages, ensuring event handlers added in `"open"` do not miss any messages.
+- Fixed `connReqMu` usage to correctly protect `conn` and `ctx` (was incorrectly
+  using `dataMu`).
+- The `"open"`/`"connect"` event now fires synchronously inside `Bind` before
+  the goroutine starts to read inbound messages, ensuring event handlers added
+  in `"open"` do not miss any messages.
 
 ## [1.5.0] - 2026-04-22
 
@@ -85,7 +105,8 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Changed
 
-- Refactored module dependencies so the primary `ws-server-wrapper-go` module has no adapter-module dependencies.
+- Refactored module dependencies so the primary `ws-server-wrapper-go` module
+  has no adapter-module dependencies.
 
 ## [1.4.0] - 2026-04-01
 
@@ -97,7 +118,8 @@ Current ws-wrapper compatibility: **v4.3**.
 ### Changed
 
 - [ws-wrapper](https://github.com/bminer/ws-wrapper) **v4.1** is supported.
-- Request rejections are encoded as JavaScript errors for ws-wrapper v4 compatibility.
+- Request rejections are encoded as JavaScript errors for ws-wrapper v4
+  compatibility.
 - `HandlerContextFunc` now returns `Context` only.
 
 ### Fixed
@@ -109,7 +131,9 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Changed
 
-- Deferred JSON decoding of message arguments until handler invocation (`[]json.RawMessage`) so values can decode directly into event-handler parameter types (instead of first decoding object values as `map[string]any`).
+- Deferred JSON decoding of message arguments until handler invocation
+  (`[]json.RawMessage`) so values can decode directly into event-handler
+  parameter types (instead of first decoding object values as `map[string]any`).
 - Updated dependencies.
 
 ### Fixed
@@ -120,11 +144,13 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `Message.Processed`, a Go channel closed after a message is processed (useful for timing/synchronizing handler execution).
+- Added `Message.Processed`, a Go channel closed after a message is processed
+  (useful for timing/synchronizing handler execution).
 
 ### Changed
 
-- Improved event handler invocation behavior: nil interface-typed arguments are accepted when appropriate, and pointer-typed parameters are decoded correctly.
+- Improved event handler invocation behavior: nil interface-typed arguments are
+  accepted when appropriate, and pointer-typed parameters are decoded correctly.
 
 ### Fixed
 
@@ -134,7 +160,8 @@ Current ws-wrapper compatibility: **v4.3**.
 
 ### Added
 
-- Added `ClientFromContext` helper to return `*Client` from event-handler contexts.
+- Added `ClientFromContext` helper to return `*Client` from event-handler
+  contexts.
 
 ### Changed
 
@@ -150,11 +177,13 @@ Current ws-wrapper compatibility: **v4.3**.
 - Client/server event handlers, including one-time handlers.
 - Client request support and server broadcast support.
 - Per-client thread-safe in-memory key/value storage.
-- Reflection-based handler invocation with `context.Context` support and argument type conversions.
+- Reflection-based handler invocation with `context.Context` support and
+  argument type conversions.
 - `coder/websocket` adapter module.
 - Example echo app.
 
-[unreleased]: https://github.com/bminer/ws-server-wrapper-go/compare/v1.7.0...HEAD
+[unreleased]:
+	https://github.com/bminer/ws-server-wrapper-go/compare/v1.7.0...HEAD
 [1.7.0]: https://github.com/bminer/ws-server-wrapper-go/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/bminer/ws-server-wrapper-go/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/bminer/ws-server-wrapper-go/compare/v1.4.0...v1.5.0
