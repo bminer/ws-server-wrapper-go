@@ -48,6 +48,8 @@ Current ws-wrapper compatibility: **v4.3**.
 - The adapter modules now require `ws-server-wrapper-go` v1.7.0 instead of the
   nonexistent v0.0.0, so `go get` works for an adapter even when the main module
   has not been added first.
+- A request whose arguments could not be encoded as JSON was left pending until
+  the connection closed.
 - The `ClientChannel.On` documentation now describes how arguments are decoded
   from JSON; added documentation for `"open"`/`"connect"` events.
 

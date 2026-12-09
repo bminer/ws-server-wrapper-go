@@ -1281,3 +1281,25 @@ func TestIgnoredMessage(t *testing.T) {
 
 	conn.Close(StatusNormalClosure, "done")
 }
+
+// TestRequestEncodeErrorDoesNotLeak verifies that a request whose arguments
+// cannot be encoded as JSON is not left in the pending requests map.
+func TestRequestEncodeErrorDoesNotLeak(t *testing.T) {
+	client := NewClient(nil)
+	conn := newMockConn()
+	client.Bind(conn)
+
+	_, err := client.Request(context.Background(), "x", make(chan int))
+	if err == nil {
+		t.Fatal("expected JSON encoding error")
+	}
+
+	client.connReqMu.Lock()
+	n := len(client.outboundRequests)
+	client.connReqMu.Unlock()
+	if n != 0 {
+		t.Fatalf("expected no pending requests, got %d", n)
+	}
+
+	conn.Close(StatusNormalClosure, "done")
+}

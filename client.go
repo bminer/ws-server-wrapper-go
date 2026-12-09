@@ -419,6 +419,7 @@ func (c *Client) sendRequest(
 		c.connReqMu.Unlock()
 		return nil, errClosed
 	}
+
 	// Create channel for message response
 	respCh := make(chan messageResponse, 1)
 	// Add channel to client's pending requests and get unique request ID
@@ -433,11 +434,15 @@ func (c *Client) sendRequest(
 		c.connReqMu.Unlock()
 	}
 
-	// Encode arguments as JSON
+	// Encode arguments as JSON. If encoding fails, remove the request from the
+	// pending requests.
 	jsonArgs := make([]json.RawMessage, len(arguments))
 	for i, arg := range arguments {
 		buf, err := json.Marshal(arg)
 		if err != nil {
+			c.connReqMu.Lock()
+			delete(c.outboundRequests, requestID)
+			c.connReqMu.Unlock()
 			return nil, err
 		}
 		jsonArgs[i] = buf
