@@ -687,6 +687,20 @@ func (c *Client) handleMessage(ctx context.Context, msg Message) error {
 func (c *Client) handleEvent(
 	ctx context.Context, msg Message, eventName string,
 ) error {
+	// Reserved events on the main channel are emitted locally and must never be
+	// received from the remote end; otherwise, the lookup below would find (and
+	// consume Once) reserved event handlers.
+	if msg.Channel == "" && msg.AnonymousChannel == 0 &&
+		IsReservedEvent(eventName) {
+		defer close(msg.processed)
+		if msg.RequestID != nil {
+			return c.sendReject(ctx, msg.RequestID, fmt.Errorf(
+				"cannot receive reserved event %q on main channel", eventName,
+			))
+		}
+		return nil
+	}
+
 	// For anonymous channels, verify the channel exists; send abort if not.
 	if anonID := msg.AnonymousChannel; anonID != 0 {
 		c.connReqMu.Lock()

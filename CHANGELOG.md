@@ -38,6 +38,12 @@ Current ws-wrapper compatibility: **v4.3**.
   reverses the reasoning behind the 1.4.0 change that removed its `CancelFunc`
   return value.
 
+### Fixed
+
+- Reserved events (e.g. `close`) received on the main channel are now rejected.
+  Previously, the remote end could send them as ordinary events, consuming
+  reserved event handlers registered with `Once` so they never fired.
+
 ## [1.7.0] - 2026-05-06
 
 ### Added

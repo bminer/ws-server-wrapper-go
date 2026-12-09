@@ -411,6 +411,65 @@ func TestMissingHandlerReturnsError(t *testing.T) {
 	conn.Close(StatusNormalClosure, "done")
 }
 
+// TestReservedEventNotReceived verifies that a reserved event received on the
+// main channel is rejected without reaching (or consuming) the reserved event
+// handler, while reserved names on named channels are still routed normally.
+func TestReservedEventNotReceived(t *testing.T) {
+	server := NewServer()
+	conn := newMockConn()
+
+	closed := make(chan struct{}, 1)
+	server.Once("close", func(*Client, StatusCode, string, bool) {
+		closed <- struct{}{}
+	})
+	server.Of("io").On("close", func() (string, error) {
+		return "io close", nil
+	})
+
+	if err := server.Accept(conn); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID := 1
+	conn.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"close"`)},
+	})
+	resp := conn.waitWritten(t, time.Second)
+	if exp := map[string]any{
+		"message": `cannot receive reserved event "close" on main channel`,
+	}; !reflect.DeepEqual(exp, resp.ResponseError) {
+		t.Fatalf("expected error %v, got %v", exp, resp.ResponseError)
+	}
+
+	// Reserved names are allowed on named channels
+	reqID = 2
+	conn.send(Message{
+		Channel:   "io",
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"close"`)},
+	})
+	resp = conn.waitWritten(t, time.Second)
+	if resp.ResponseData != "io close" {
+		t.Fatalf("expected response data 'io close', got %v", resp.ResponseData)
+	}
+
+	// The close handler must not have fired before the connection closes
+	select {
+	case <-closed:
+		t.Fatal("close handler fired before the connection closed")
+	default:
+	}
+
+	// The Once "close" handler was not consumed, so it fires on close
+	conn.Close(StatusNormalClosure, "done")
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("close handler did not fire")
+	}
+}
+
 // TestOnceHandler verifies that a handler registered with Once is called only
 // once; subsequent identical requests receive an error response.
 func TestOnceHandler(t *testing.T) {
