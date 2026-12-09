@@ -45,6 +45,9 @@ Current ws-wrapper compatibility: **v4.3**.
 - Reserved events (e.g. `close`) received on the main channel are now rejected.
   Previously, the remote end could send them as ordinary events, consuming
   reserved event handlers registered with `Once` so they never fired.
+- The adapter modules now require `ws-server-wrapper-go` v1.7.0 instead of the
+  nonexistent v0.0.0, so `go get` works for an adapter even when the main module
+  has not been added first.
 - The `ClientChannel.On` documentation now describes how arguments are decoded
   from JSON; added documentation for `"open"`/`"connect"` events.
 
