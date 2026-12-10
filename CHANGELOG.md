@@ -50,6 +50,7 @@ Current ws-wrapper compatibility: **v4.3**.
   has not been added first.
 - A request whose arguments could not be encoded as JSON was left pending until
   the connection closed.
+- A connection accepted while `Server.Close` was running could be left open.
 - The `ClientChannel.On` documentation now describes how arguments are decoded
   from JSON; added documentation for `"open"`/`"connect"` events.
 

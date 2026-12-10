@@ -88,6 +88,16 @@ func (s *Server) Accept(conn Conn) error {
 	// Finally, bind the connection to the client
 	// This emits the "open" event and starts reading inbound messages
 	client.Bind(conn)
+
+	// If Close ran before Bind attached the connection, Close skipped this
+	// client, so close it now
+	s.clientsMu.Lock()
+	closed := s.clients == nil
+	s.clientsMu.Unlock()
+	if closed {
+		client.close(StatusGoingAway, "server is closing", false, true)
+		return fmt.Errorf("server is closed and cannot accept connections")
+	}
 	return nil
 }
 

@@ -1303,3 +1303,28 @@ func TestRequestEncodeErrorDoesNotLeak(t *testing.T) {
 
 	conn.Close(StatusNormalClosure, "done")
 }
+
+// TestServerAcceptCloseRace verifies that a connection accepted concurrently
+// with Server.Close is never left open after both calls return.
+func TestServerAcceptCloseRace(t *testing.T) {
+	for i := range 20000 {
+		server := NewServer()
+		conn := newMockConn()
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			server.Close()
+		}()
+		_ = server.Accept(conn)
+		wg.Wait()
+
+		select {
+		case <-conn.closeCh:
+		default:
+			conn.Close(StatusNormalClosure, "cleanup")
+			t.Fatalf("iteration %d: connection left open after Server.Close", i)
+		}
+	}
+}
