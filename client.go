@@ -9,9 +9,10 @@ import (
 	"sync"
 )
 
-// errRebound is the context cancellation cause set by Bind when it attaches a
-// new connection. readMessages detects it to exit silently instead of treating
-// the context cancellation as a real connection error.
+// errRebound is used when Bind replaces an existing connection. It is the
+// cancellation cause of the old connection's context and its anonymous
+// channels, the error returned by its pending requests, and the reason sent
+// when closing the old connection.
 var errRebound = errors.New("client bound to new connection")
 
 // errClosed is returned when an operation is attempted on a closed connection.

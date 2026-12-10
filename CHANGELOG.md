@@ -194,7 +194,7 @@ Current ws-wrapper compatibility: **v4.3**.
 - Example echo app.
 
 [unreleased]:
-	https://github.com/bminer/ws-server-wrapper-go/compare/v1.7.0...HEAD
+  https://github.com/bminer/ws-server-wrapper-go/compare/v1.7.0...HEAD
 [1.7.0]: https://github.com/bminer/ws-server-wrapper-go/compare/v1.6.0...v1.7.0
 [1.6.0]: https://github.com/bminer/ws-server-wrapper-go/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/bminer/ws-server-wrapper-go/compare/v1.4.0...v1.5.0

@@ -90,7 +90,7 @@ func (s *Server) Accept(conn Conn) error {
 	client.Bind(conn)
 
 	// If Close ran before Bind attached the connection, Close skipped this
-	// client, so close it now
+	// client. Check one last time to see if the server is closed or not.
 	s.clientsMu.Lock()
 	closed := s.clients == nil
 	s.clientsMu.Unlock()

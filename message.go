@@ -10,7 +10,8 @@ import (
 )
 
 // weakBool is a boolean value that can be unmarshalled from a JSON boolean
-// or integer (where 0 = false and 1 = true).
+// or integer (where 0 = false and 1 = true). Any other value, including null,
+// is an error.
 type weakBool bool
 
 func (bit *weakBool) UnmarshalJSON(data []byte) error {

@@ -3,6 +3,7 @@ package wrapper
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -300,6 +301,44 @@ func TestResponseJSErrorUnmarshal(t *testing.T) {
 	}
 	if exp := "response error is not a string"; err == nil || err.Error() != exp {
 		t.Errorf("expected error %q, got %v", exp, err)
+	}
+}
+
+// TestWeakBoolUnmarshal verifies that weakBool accepts JSON booleans and 0/1,
+// and that any other value returns a *json.UnmarshalTypeError, so the message
+// is treated as malformed (see isDecodeError) rather than as a read error.
+func TestWeakBoolUnmarshal(t *testing.T) {
+	for _, tc := range []struct {
+		in  string
+		exp bool
+	}{
+		{`true`, true},
+		{`1`, true},
+		{`false`, false},
+		{`0`, false},
+	} {
+		b := weakBool(!tc.exp) // ensure the value is overwritten
+		if err := json.Unmarshal([]byte(tc.in), &b); err != nil {
+			t.Errorf("%s: unexpected error: %v", tc.in, err)
+		} else if bool(b) != tc.exp {
+			t.Errorf("%s: expected %v, got %v", tc.in, tc.exp, b)
+		}
+	}
+
+	for _, in := range []string{`2`, `-1`, `"true"`, `"1"`, `[]`, `{}`, `null`} {
+		var b weakBool
+		err := json.Unmarshal([]byte(in), &b)
+		var typeErr *json.UnmarshalTypeError
+		if !errors.As(err, &typeErr) {
+			t.Errorf("%s: expected *json.UnmarshalTypeError, got %v", in, err)
+		}
+
+		// The same value in a message must be treated as malformed
+		var m Message
+		err = json.Unmarshal([]byte(`{"i":1,"d":"ok","_":`+in+`}`), &m)
+		if !isDecodeError(err) {
+			t.Errorf("message with _=%s: expected a decode error, got %v", in, err)
+		}
 	}
 }
 
