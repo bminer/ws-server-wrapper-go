@@ -30,6 +30,10 @@ Current ws-wrapper compatibility: **v4.3**.
 
 - Error messages now quote names with double quotes instead of single quotes,
   e.g. `no event listener for "foo"` instead of `no event listener for 'foo'`.
+- Malformed messages (e.g. non-JSON data) are now silently ignored, like the
+  ws-wrapper JavaScript library does. Previously, they closed the connection
+  with `StatusInternalError`. `Conn.ReadMessage` implementations should return
+  JSON decoding errors (e.g. `*json.SyntaxError`) for such messages.
 
 ### Deprecated
 

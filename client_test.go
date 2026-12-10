@@ -1156,6 +1156,80 @@ func (r *readErrConn) ReadMessage(ctx context.Context, msg *Message) error {
 	return r.err
 }
 
+// rawConn is a mockConn that receives raw WebSocket message data and decodes
+// it as JSON, like the adapters do. Decoding errors are wrapped, as the coder
+// adapter does.
+type rawConn struct {
+	*mockConn
+	rawCh chan []byte
+}
+
+func (r *rawConn) ReadMessage(ctx context.Context, msg *Message) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.closeCh:
+		return context.Canceled
+	case data := <-r.rawCh:
+		if err := json.Unmarshal(data, msg); err != nil {
+			return fmt.Errorf("failed to unmarshal JSON: %w", err)
+		}
+		return nil
+	}
+}
+
+// TestMalformedMessagesIgnored verifies that malformed messages are silently
+// ignored: no "message" or "error" event fires, the connection stays open, and
+// the next valid message is handled.
+func TestMalformedMessagesIgnored(t *testing.T) {
+	server := NewServer()
+	conn := &rawConn{mockConn: newMockConn(), rawCh: make(chan []byte, 16)}
+
+	events := make(chan string, 16)
+	server.On("error", func(c *Client, err error) { events <- "error: " + err.Error() })
+	server.On("close", func(c *Client, s StatusCode, reason string, userClosed bool) {
+		events <- "close: " + reason
+	})
+	server.On("open", func(c *Client) {
+		c.On("message", func(c *Client, msg Message) {
+			events <- "message: " + msg.EventName()
+		})
+	})
+	server.On("echo", func(s string) (string, error) {
+		return s, nil
+	})
+
+	if err := server.Accept(conn); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, data := range []string{
+		`not json`,             // syntax error
+		`"a string"`,           // wrong type for a message
+		`{"a":5}`,              // wrong type for a field
+		`{"a":["echo"],"_":2}`, // invalid weakBool
+	} {
+		conn.rawCh <- []byte(data)
+	}
+	conn.rawCh <- []byte(`{"a":["echo","hi"],"i":1}`)
+
+	resp := conn.waitWritten(t, time.Second)
+	if resp.ResponseData != "hi" {
+		t.Fatalf("expected response data 'hi', got %+v", resp)
+	}
+	// Only the valid message reaches the "message" handler
+	if got := <-events; got != "message: echo" {
+		t.Fatalf("expected only 'message: echo', got %q", got)
+	}
+	select {
+	case got := <-events:
+		t.Fatalf("unexpected event: %q", got)
+	default:
+	}
+
+	conn.Close(StatusNormalClosure, "done")
+}
+
 // TestReadErrorFiresErrorAndCloseHandlers verifies that a read failure fires
 // the client and server "error" handlers, then closes the connection with
 // StatusInternalError. It also covers the legacy three-argument close handler

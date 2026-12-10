@@ -7,7 +7,11 @@ import "context"
 // connection to properly handle control frames.
 type Conn interface {
 	// ReadMessage reads a message from the WebSocket connection. The context
-	// is used to cancel the read operation.
+	// is used to cancel the read operation. If the message cannot be decoded,
+	// ReadMessage should still consume the entire WebSocket message and return
+	// the JSON error (e.g. *json.SyntaxError or *json.UnmarshalTypeError, which
+	// may be wrapped). Such messages are silently ignored, and the next call
+	// must read the next message.
 	ReadMessage(ctx context.Context, msg *Message) error
 	// WriteMessage writes a message to the WebSocket connection. The context
 	// is used to cancel the write operation.

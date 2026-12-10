@@ -500,6 +500,10 @@ func (c *Client) readMessages() {
 		if ctx.Err() != nil {
 			// Connection was lost; exit silently
 			return
+		} else if isDecodeError(err) {
+			// Silently ignore malformed (e.g. non-JSON) messages, like the
+			// ws-wrapper JavaScript library does
+			continue
 		} else if err != nil {
 			// Emit error and close connection
 			err = fmt.Errorf("read message: %w", err)
@@ -536,6 +540,15 @@ func (c *Client) readMessages() {
 			return
 		}
 	}
+}
+
+// isDecodeError reports whether err, returned by Conn.ReadMessage, is a JSON
+// decoding error. Such an error means the message was malformed, but the
+// connection is still usable.
+func isDecodeError(err error) bool {
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr)
 }
 
 // emitOpen fires the "open" and "connect" event handlers registered on the

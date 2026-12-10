@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
+	"reflect"
 	"strconv"
 )
 
@@ -20,7 +20,12 @@ func (bit *weakBool) UnmarshalJSON(data []byte) error {
 	} else if asString == "0" || asString == "false" {
 		*bit = false
 	} else {
-		return fmt.Errorf("invalid value for boolean: %s", asString)
+		// Return a JSON type error so readMessages treats the message as
+		// malformed rather than as a connection error
+		return &json.UnmarshalTypeError{
+			Value: asString,
+			Type:  reflect.TypeFor[weakBool](),
+		}
 	}
 	return nil
 }
