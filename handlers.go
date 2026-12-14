@@ -42,11 +42,12 @@ func IsReservedEvent(eventName string) bool {
 }
 
 // handlerName is a unique key for a handler function. For named and main
-// channels AnonymousChannel is zero; for anonymous (request-scoped) channels
-// Channel is empty and AnonymousChannel holds the numeric channel ID.
+// channels AnonymousChannel is nil; for anonymous (request-scoped) channels
+// Channel is empty and AnonymousChannel is the channel. Anonymous channel IDs
+// are only unique within a connection, so the channel itself is the key.
 type handlerName struct {
 	Channel          string
-	AnonymousChannel int
+	AnonymousChannel *AnonymousChannel
 	Event            string
 }
 
@@ -241,17 +242,17 @@ func emitReserved(
 // channel from both persistent and one-time handler maps.
 func closeHandlersForChannel(
 	channel string,
-	anonID int,
+	anon *AnonymousChannel,
 	handlers map[handlerName]any,
 	handlersOnce map[handlerName]any,
 ) {
 	for key := range handlers {
-		if key.Channel == channel && key.AnonymousChannel == anonID {
+		if key.Channel == channel && key.AnonymousChannel == anon {
 			delete(handlers, key)
 		}
 	}
 	for key := range handlersOnce {
-		if key.Channel == channel && key.AnonymousChannel == anonID {
+		if key.Channel == channel && key.AnonymousChannel == anon {
 			delete(handlersOnce, key)
 		}
 	}
@@ -275,8 +276,8 @@ func registerClientHandler(
 		}
 	} else {
 		chanName := key.Channel
-		if key.AnonymousChannel != 0 {
-			chanName = strconv.Itoa(key.AnonymousChannel)
+		if key.AnonymousChannel != nil {
+			chanName = strconv.Itoa(key.AnonymousChannel.id)
 		}
 		if err := checkHandler(chanName, key.Event, handler); err != nil {
 			panic(err)

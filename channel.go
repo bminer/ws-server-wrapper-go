@@ -132,7 +132,7 @@ func (ch *ClientChannel) Emit(ctx context.Context, arguments ...any) error {
 			"cannot emit reserved event %q on main channel", eventName,
 		)
 	}
-	return c.sendEvent(ctx, ch.name, 0, arguments...)
+	return c.sendEvent(ctx, ch.name, arguments...)
 }
 
 // Request sends a request to the client and returns the response. The passed
@@ -154,7 +154,7 @@ func (ch *ClientChannel) Request(
 			"cannot emit reserved event %q on main channel", eventName,
 		)
 	}
-	return c.sendRequest(ctx, ch.name, 0, arguments...)
+	return c.sendRequest(ctx, ch.name, arguments...)
 }
 
 // Name returns the name of this channel. Returns an empty string for the main
@@ -173,7 +173,7 @@ func (ch *ClientChannel) Close() error {
 	}
 	ch.client = nil
 	c.handlersMu.Lock()
-	closeHandlersForChannel(ch.name, 0, c.handlers, c.handlersOnce)
+	closeHandlersForChannel(ch.name, nil, c.handlers, c.handlersOnce)
 	c.handlersMu.Unlock()
 	return nil
 }
@@ -240,7 +240,7 @@ func (c *ServerChannel) Close() error {
 	}
 	c.server = nil
 	s.handlersMu.Lock()
-	closeHandlersForChannel(c.name, 0, s.handlers, s.handlersOnce)
+	closeHandlersForChannel(c.name, nil, s.handlers, s.handlersOnce)
 	s.handlersMu.Unlock()
 	return nil
 }
@@ -276,7 +276,7 @@ func (c *ServerChannel) Emit(ctx context.Context, arguments ...any) error {
 	// TODO: Perhaps only JSON encode the message once?
 	var errs []error
 	for _, client := range clientsCopy {
-		err := client.sendEvent(ctx, c.name, 0, arguments...)
+		err := client.sendEvent(ctx, c.name, arguments...)
 		// Ignore if client was closed since copy was made
 		if err != nil && !errors.Is(err, errClosed) {
 			errs = append(errs, ClientError{Client: client, error: err})
