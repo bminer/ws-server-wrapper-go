@@ -283,13 +283,16 @@ func TestSendCancel_DefaultReason(t *testing.T) {
 	client.Bind(conn)
 
 	reqID := 42
-	client.connReqMu.Lock()
-	client.outboundRequests[reqID] = outboundRequest{
+	client.connMu.Lock()
+	current := client.conn
+	client.connMu.Unlock()
+	current.mu.Lock()
+	current.outbound[reqID] = outboundRequest{
 		respCh: make(chan messageResponse, 1),
 		ctx:    context.Background(),
 	}
-	client.connReqMu.Unlock()
-	if err := client.sendCancel(context.Background(), &reqID, nil); err != nil {
+	current.mu.Unlock()
+	if err := current.sendCancel(reqID, nil); err != nil {
 		t.Fatalf("sendCancel returned error: %v", err)
 	}
 
@@ -755,7 +758,7 @@ func TestSetHandlerContextCancellation(t *testing.T) {
 
 // TestHandlerCancellationReason verifies that the reason string in a
 // cancellation message is surfaced as context.Cause inside the handler.
-// Note: handleMessage stores the cancel func in inboundCancels before
+// Note: handleMessage stores the cancel func with its connection before
 // launching the handler goroutine, so no handlerStarted signal is needed —
 // by the time readMessages loops to the cancellation message the cancel func
 // is already registered.
@@ -818,7 +821,7 @@ func TestHandlerCancellationAfterCompletion(t *testing.T) {
 		Arguments: []json.RawMessage{[]byte(`"fast"`)},
 	})
 
-	// Wait for the handler to complete and its inboundCancels entry to be removed.
+	// Wait for the handler to complete and its cancel func to be removed.
 	conn.waitWritten(t, 2*time.Second)
 	time.Sleep(50 * time.Millisecond)
 
@@ -1146,6 +1149,53 @@ func TestBind_UserClosed(t *testing.T) {
 	})
 }
 
+// TestBind_Nil verifies that Bind(nil) closes the Client like
+// Close(StatusNormalClosure, "") instead of attaching a nil Conn.
+func TestBind_Nil(t *testing.T) {
+	t.Run("not connected", func(t *testing.T) {
+		client := NewClient(nil)
+		client.On("close", func(*Client, StatusCode, string, bool) {
+			t.Error("close handler fired for a client that was never bound")
+		})
+		client.Bind(nil) // must not panic
+		if err := client.Emit(context.Background(), "ping"); !errors.Is(err, errClosed) {
+			t.Fatalf("Emit after Bind(nil): got %v, want errClosed", err)
+		}
+	})
+
+	t.Run("connected", func(t *testing.T) {
+		client := NewClient(nil)
+		conn := newMockConn()
+		type closeEvent struct {
+			status     StatusCode
+			userClosed bool
+		}
+		got := make(chan closeEvent, 1)
+		client.On("close", func(_ *Client, status StatusCode, _ string, userClosed bool) {
+			got <- closeEvent{status, userClosed}
+		})
+		client.Bind(conn)
+		client.Bind(nil)
+
+		select {
+		case ev := <-got:
+			if ev.status != StatusNormalClosure || !ev.userClosed {
+				t.Fatalf("close event: got %+v, want StatusNormalClosure, userClosed=true", ev)
+			}
+		default:
+			t.Fatal("close handler did not fire before Bind(nil) returned")
+		}
+		select {
+		case <-conn.closeCh:
+		default:
+			t.Fatal("Bind(nil) did not close the previous Conn")
+		}
+		if err := client.Emit(context.Background(), "ping"); !errors.Is(err, errClosed) {
+			t.Fatalf("Emit after Bind(nil): got %v, want errClosed", err)
+		}
+	})
+}
+
 // readErrConn is a mockConn whose reads always fail with err.
 type readErrConn struct {
 	*mockConn
@@ -1356,6 +1406,660 @@ func TestIgnoredMessage(t *testing.T) {
 	conn.Close(StatusNormalClosure, "done")
 }
 
+// TestBind_InFlightRequestDoesNotCloseNewConn verifies that a request still
+// being handled when Bind attaches a new connection does not send its response
+// to (or close) the new connection.
+func TestBind_InFlightRequestDoesNotCloseNewConn(t *testing.T) {
+	client := NewClient(nil)
+
+	closed := make(chan string, 1)
+	client.On("close", func(c *Client, s StatusCode, reason string, userClosed bool) {
+		closed <- reason
+	})
+	started := make(chan struct{})
+	client.On("slow", func(ctx context.Context) (string, error) {
+		close(started)
+		<-ctx.Done() // cancelled when Bind attaches the new connection
+		return "", ctx.Err()
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"slow"`)},
+	})
+	<-started
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+
+	// The old request's response must not be written to the new connection,
+	// and the new connection must stay open.
+	select {
+	case reason := <-closed:
+		t.Fatalf("new connection was closed: %s", reason)
+	case msg := <-conn2.writeCh:
+		t.Fatalf("unexpected message written to new connection: %+v", msg)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// recordingConn is a mockConn that reports every WriteMessage call on writes,
+// including calls with a cancelled context.
+type recordingConn struct {
+	*mockConn
+	writes chan *Message
+}
+
+func (r *recordingConn) WriteMessage(ctx context.Context, msg *Message) error {
+	r.writes <- msg
+	return r.mockConn.WriteMessage(ctx, msg)
+}
+
+// TestBind_OldHandlerEmitDoesNotWriteToNewConn verifies that a handler from the
+// previous connection that calls Emit or Request with its (now cancelled)
+// context after Bind does not write to the new connection.
+func TestBind_OldHandlerEmitDoesNotWriteToNewConn(t *testing.T) {
+	client := NewClient(nil)
+
+	started := make(chan struct{})
+	errs := make(chan error, 2)
+	client.On("slow", func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done() // cancelled when Bind attaches the new connection
+		errs <- client.Emit(ctx, "late")
+		_, err := client.Request(ctx, "late")
+		errs <- err
+		return nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	conn1.send(Message{Arguments: []json.RawMessage{[]byte(`"slow"`)}})
+	<-started
+
+	conn2 := &recordingConn{newMockConn(), make(chan *Message, 4)}
+	client.Bind(conn2)
+
+	for range 2 {
+		if err := <-errs; !errors.Is(err, errRebound) {
+			t.Errorf("got error %v, want %v", err, errRebound)
+		}
+	}
+	select {
+	case msg := <-conn2.writes:
+		t.Fatalf("unexpected message written to new connection: %+v", msg)
+	default:
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// blockingWriteConn is a mockConn whose WriteMessage blocks until its context
+// is cancelled. writing receives a value when a write starts.
+type blockingWriteConn struct {
+	*mockConn
+	writing chan struct{}
+}
+
+func (b *blockingWriteConn) WriteMessage(ctx context.Context, msg *Message) error {
+	select {
+	case b.writing <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestBind_DuringResponseWrite verifies that when Bind attaches a new
+// connection while a response is being written to the old one, the failed
+// write neither closes the new connection nor emits an "error" event.
+func TestBind_DuringResponseWrite(t *testing.T) {
+	client := NewClient(nil)
+
+	events := make(chan string, 2)
+	client.On("close", func(c *Client, s StatusCode, reason string, userClosed bool) {
+		events <- "close: " + reason
+	})
+	client.On("error", func(c *Client, err error) {
+		events <- "error: " + err.Error()
+	})
+	client.On("fast", func() (string, error) {
+		return "done", nil
+	})
+
+	conn1 := &blockingWriteConn{mockConn: newMockConn(), writing: make(chan struct{}, 1)}
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"fast"`)},
+	})
+	<-conn1.writing // the response is being written to conn1
+
+	conn2 := newMockConn()
+	client.Bind(conn2) // cancels conn1's context, failing the write
+
+	select {
+	case ev := <-events:
+		t.Fatalf("unexpected event: %s", ev)
+	case msg := <-conn2.writeCh:
+		t.Fatalf("unexpected message written to new connection: %+v", msg)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// holdMessage returns a "message" handler that blocks the read loop on the first
+// message matching match, so a test can call Bind after that message has been
+// read from the old connection but before it is handled. held receives the
+// message; closing release lets the read loop handle it.
+func holdMessage(
+	match func(Message) bool,
+) (handler func(*Client, Message), held chan Message, release chan struct{}) {
+	held = make(chan Message, 1)
+	release = make(chan struct{})
+	var once sync.Once
+	handler = func(c *Client, m Message) {
+		if !match(m) {
+			return
+		}
+		first := false
+		once.Do(func() { first = true })
+		if first {
+			held <- m
+			<-release
+		}
+	}
+	return handler, held, release
+}
+
+// TestBind_OldRequestKeepsNewRequestCancellable verifies that a request read
+// from the old connection but handled after Bind is ignored, and does not
+// prevent the remote end from cancelling a request with the same ID on the new
+// connection.
+func TestBind_OldRequestKeepsNewRequestCancellable(t *testing.T) {
+	client := NewClient(nil)
+
+	hold, held, release := holdMessage(func(m Message) bool {
+		return m.EventName() == "old"
+	})
+	client.On("message", hold)
+	oldCalled := make(chan struct{}, 1)
+	client.On("old", func() error {
+		oldCalled <- struct{}{}
+		return nil
+	})
+	newStarted := make(chan struct{})
+	newCause := make(chan error, 1)
+	client.On("new", func(ctx context.Context) error {
+		close(newStarted)
+		<-ctx.Done()
+		newCause <- context.Cause(ctx)
+		return nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"old"`)},
+	})
+	oldMsg := <-held // read from conn1, but not handled yet
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	// A request with the same ID on the new connection
+	conn2.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"new"`)},
+	})
+	<-newStarted
+
+	// Handle the old request after Bind; it must be ignored
+	close(release)
+	<-oldMsg.Processed()
+	select {
+	case <-oldCalled:
+		t.Fatal("request from the old connection was handled after Bind")
+	default:
+	}
+
+	conn2.send(Message{RequestID: &reqID, CancelReason: "stop"})
+	select {
+	case cause := <-newCause:
+		if cause == nil || cause.Error() != "stop" {
+			t.Fatalf("expected cause 'stop', got %v", cause)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("request on the new connection was not cancelled")
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// TestBind_OldHandlerKeepsNewRequestCancellable verifies that when a request
+// handler from the old connection finishes after Bind, it does not remove the
+// cancellation entry of a request with the same ID on the new connection.
+func TestBind_OldHandlerKeepsNewRequestCancellable(t *testing.T) {
+	client := NewClient(nil)
+
+	msgs := make(chan Message, 4)
+	client.On("message", func(c *Client, m Message) { msgs <- m })
+	oldStarted := make(chan struct{})
+	release := make(chan struct{})
+	client.On("old", func(ctx context.Context) error {
+		close(oldStarted)
+		<-ctx.Done() // cancelled when Bind attaches the new connection
+		<-release
+		return ctx.Err()
+	})
+	newStarted := make(chan struct{})
+	newCause := make(chan error, 1)
+	client.On("new", func(ctx context.Context) error {
+		close(newStarted)
+		<-ctx.Done()
+		newCause <- context.Cause(ctx)
+		return nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"old"`)},
+	})
+	oldMsg := <-msgs
+	<-oldStarted // the old request is registered and its handler is running
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	// A request with the same ID on the new connection
+	conn2.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"new"`)},
+	})
+	<-msgs
+	<-newStarted
+
+	// Let the old request finish and wait for its cleanup
+	close(release)
+	<-oldMsg.Processed()
+
+	conn2.send(Message{RequestID: &reqID, CancelReason: "stop"})
+	select {
+	case cause := <-newCause:
+		if cause == nil || cause.Error() != "stop" {
+			t.Fatalf("expected cause 'stop', got %v", cause)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("request on the new connection was not cancelled")
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// TestBind_OldCancelIgnored verifies that a cancellation read from the old
+// connection but handled after Bind does not cancel a request with the same ID
+// on the new connection.
+func TestBind_OldCancelIgnored(t *testing.T) {
+	client := NewClient(nil)
+
+	hold, held, release := holdMessage(func(m Message) bool {
+		return m.CancelReason != nil
+	})
+	client.On("message", hold)
+	started := make(chan struct{})
+	cause := make(chan error, 1)
+	client.On("slow", func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		cause <- context.Cause(ctx)
+		return nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{RequestID: &reqID, CancelReason: "from old connection"})
+	oldMsg := <-held
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	conn2.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"slow"`)},
+	})
+	<-started
+
+	close(release)
+	<-oldMsg.Processed()
+	select {
+	case err := <-cause:
+		t.Fatalf("request on the new connection was cancelled: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// openAnonChannel sends a request with the given ID on conn that opens an
+// anonymous channel via the "stream" handler, and returns the channel.
+func openAnonChannel(
+	t *testing.T, conn *mockConn, reqID int, chans chan *AnonymousChannel,
+) *AnonymousChannel {
+	t.Helper()
+	conn.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"stream"`)},
+	})
+	if resp := conn.waitWritten(t, time.Second); resp.AnonymousChannel == 0 {
+		t.Fatalf("expected anonymous channel creation response, got %+v", resp)
+	}
+	return <-chans
+}
+
+// TestBind_OldAnonAbortIgnored verifies that an anonymous channel abort read
+// from the old connection but handled after Bind does not close a channel with
+// the same ID on the new connection.
+func TestBind_OldAnonAbortIgnored(t *testing.T) {
+	client := NewClient(nil)
+
+	hold, held, release := holdMessage(func(m Message) bool {
+		return m.AnonymousChannel != 0 && m.CancelReason != nil
+	})
+	client.On("message", hold)
+	chans := make(chan *AnonymousChannel, 1)
+	client.On("stream", func(ctx context.Context) (*AnonymousChannel, error) {
+		ch := Channel(ctx)
+		chans <- ch
+		return ch, nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{AnonymousChannel: reqID, CancelReason: "from old connection"})
+	oldMsg := <-held
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	ch := openAnonChannel(t, conn2, reqID, chans)
+
+	close(release)
+	<-oldMsg.Processed()
+	select {
+	case <-ch.Context().Done():
+		t.Fatalf("new connection's channel was closed: %v", context.Cause(ch.Context()))
+	default:
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// TestBind_OldAnonEventIgnored verifies that an anonymous channel event read
+// from the old connection but handled after Bind neither reaches a channel with
+// the same ID on the new connection nor sends an abort on the new connection.
+func TestBind_OldAnonEventIgnored(t *testing.T) {
+	client := NewClient(nil)
+
+	hold, held, release := holdMessage(func(m Message) bool {
+		return m.AnonymousChannel != 0 && m.EventName() == "data"
+	})
+	client.On("message", hold)
+	chans := make(chan *AnonymousChannel, 1)
+	data := make(chan string, 1)
+	client.On("stream", func(ctx context.Context) (*AnonymousChannel, error) {
+		ch := Channel(ctx)
+		ch.On("data", func(s string) error {
+			data <- s
+			return nil
+		})
+		chans <- ch
+		return ch, nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		AnonymousChannel: reqID,
+		Arguments:        []json.RawMessage{[]byte(`"data"`), []byte(`"old"`)},
+	})
+	oldMsg := <-held
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	openAnonChannel(t, conn2, reqID, chans)
+
+	close(release)
+	<-oldMsg.Processed()
+	select {
+	case s := <-data:
+		t.Fatalf("old connection's event reached the new channel: %q", s)
+	default:
+	}
+	select {
+	case msg := <-conn2.writeCh:
+		t.Fatalf("unexpected message written to new connection: %+v", msg)
+	default:
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// TestBind_AnonChannelReturnedAfterRebind verifies that an anonymous channel
+// returned by a request handler after Bind attached a new connection is closed
+// instead of being registered on the new connection.
+func TestBind_AnonChannelReturnedAfterRebind(t *testing.T) {
+	client := NewClient(nil)
+
+	msgs := make(chan Message, 2)
+	client.On("message", func(c *Client, m Message) { msgs <- m })
+	release := make(chan struct{})
+	chans := make(chan *AnonymousChannel, 1)
+	client.On("stream", func(ctx context.Context) (*AnonymousChannel, error) {
+		ch := Channel(ctx)
+		chans <- ch
+		<-ctx.Done() // cancelled when Bind attaches the new connection
+		<-release
+		return ch, nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"stream"`)},
+	})
+	oldMsg := <-msgs
+	ch := <-chans
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	close(release)
+	<-oldMsg.Processed()
+
+	client.connMu.Lock()
+	current := client.conn
+	client.connMu.Unlock()
+	if current.anonChan(reqID) != nil {
+		t.Fatal("anonymous channel was registered on the new connection")
+	}
+	ch.mu.Lock()
+	closed := ch.client == nil
+	ch.mu.Unlock()
+	if !closed {
+		t.Fatal("anonymous channel was not closed")
+	}
+	select {
+	case msg := <-conn2.writeCh:
+		t.Fatalf("unexpected message written to new connection: %+v", msg)
+	default:
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// TestBind_OldAnonChannelKeepsNewChannel verifies that when an anonymous
+// channel from the old connection is closed after Bind, it does not remove a
+// channel with the same ID (or its handlers) on the new connection.
+func TestBind_OldAnonChannelKeepsNewChannel(t *testing.T) {
+	client := NewClient(nil)
+
+	msgs := make(chan Message, 4)
+	client.On("message", func(c *Client, m Message) { msgs <- m })
+	release := make(chan struct{})
+	client.On("old", func(ctx context.Context) (any, error) {
+		Channel(ctx) // created, but never returned
+		<-ctx.Done() // cancelled when Bind attaches the new connection
+		<-release
+		return nil, nil // the unused channel is closed after returning
+	})
+	data := make(chan string, 1)
+	client.On("new", func(ctx context.Context) (*AnonymousChannel, error) {
+		ch := Channel(ctx)
+		ch.On("data", func(s string) error {
+			data <- s
+			return nil
+		})
+		return ch, nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"old"`)},
+	})
+	oldMsg := <-msgs
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	// A request with the same ID on the new connection opens a channel
+	conn2.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"new"`)},
+	})
+	if resp := conn2.waitWritten(t, time.Second); resp.AnonymousChannel == 0 {
+		t.Fatalf("expected anonymous channel creation response, got %+v", resp)
+	}
+
+	// Let the old request finish; it closes its unused channel with the same ID
+	close(release)
+	<-oldMsg.Processed()
+
+	conn2.send(Message{
+		AnonymousChannel: reqID,
+		Arguments:        []json.RawMessage{[]byte(`"data"`), []byte(`"hello"`)},
+	})
+	select {
+	case s := <-data:
+		if s != "hello" {
+			t.Fatalf("expected 'hello', got %q", s)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("event did not reach the new connection's anonymous channel")
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
+// TestBind_OldAnonChannelHandlersNotReused verifies that handlers registered on
+// an old connection's anonymous channel, before or after Bind, never receive
+// events for a channel with the same ID on the new connection.
+func TestBind_OldAnonChannelHandlersNotReused(t *testing.T) {
+	client := NewClient(nil)
+
+	msgs := make(chan Message, 4)
+	client.On("message", func(c *Client, m Message) { msgs <- m })
+	release := make(chan struct{})
+	oldEvents := make(chan string, 2)
+	client.On("old", func(ctx context.Context) (any, error) {
+		ch := Channel(ctx) // created, but never returned
+		ch.On("before", func() error {
+			oldEvents <- "before"
+			return nil
+		})
+		<-ctx.Done() // cancelled when Bind attaches the new connection
+		<-release
+		ch.On("data", func(s string) error { // registered after Bind
+			oldEvents <- "data"
+			return nil
+		})
+		return nil, nil
+	})
+	data := make(chan string, 1)
+	client.On("new", func(ctx context.Context) (*AnonymousChannel, error) {
+		ch := Channel(ctx)
+		ch.On("data", func(s string) error {
+			data <- s
+			return nil
+		})
+		return ch, nil
+	})
+
+	conn1 := newMockConn()
+	client.Bind(conn1)
+	reqID := 1
+	conn1.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"old"`)},
+	})
+	oldMsg := <-msgs
+
+	conn2 := newMockConn()
+	client.Bind(conn2)
+	// A request with the same ID on the new connection opens a channel
+	conn2.send(Message{
+		RequestID: &reqID,
+		Arguments: []json.RawMessage{[]byte(`"new"`)},
+	})
+	if resp := conn2.waitWritten(t, time.Second); resp.AnonymousChannel == 0 {
+		t.Fatalf("expected anonymous channel creation response, got %+v", resp)
+	}
+
+	// Let the old request finish; it registers a "data" handler on its channel
+	close(release)
+	<-oldMsg.Processed()
+
+	for _, ev := range []string{"before", "data"} {
+		args := []json.RawMessage{[]byte(`"` + ev + `"`)}
+		if ev == "data" {
+			args = append(args, []byte(`"hello"`))
+		}
+		conn2.send(Message{AnonymousChannel: reqID, Arguments: args})
+	}
+	// Wait until the "new" request and both events have been handled
+	for range 3 {
+		<-(<-msgs).Processed()
+	}
+	select {
+	case s := <-data:
+		if s != "hello" {
+			t.Fatalf("expected 'hello', got %q", s)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("event did not reach the new connection's anonymous channel")
+	}
+	select {
+	case ev := <-oldEvents:
+		t.Fatalf("old channel's %q handler received a new connection's event", ev)
+	default:
+	}
+
+	conn2.Close(StatusNormalClosure, "done")
+}
+
 // TestRequestEncodeErrorDoesNotLeak verifies that a request whose arguments
 // cannot be encoded as JSON is not left in the pending requests map.
 func TestRequestEncodeErrorDoesNotLeak(t *testing.T) {
@@ -1368,9 +2072,12 @@ func TestRequestEncodeErrorDoesNotLeak(t *testing.T) {
 		t.Fatal("expected JSON encoding error")
 	}
 
-	client.connReqMu.Lock()
-	n := len(client.outboundRequests)
-	client.connReqMu.Unlock()
+	client.connMu.Lock()
+	current := client.conn
+	client.connMu.Unlock()
+	current.mu.Lock()
+	n := len(current.outbound)
+	current.mu.Unlock()
 	if n != 0 {
 		t.Fatalf("expected no pending requests, got %d", n)
 	}

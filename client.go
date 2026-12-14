@@ -29,22 +29,15 @@ type outboundRequest struct {
 
 // Client represents a WebSocket client
 type Client struct {
-	ClientChannel                    // the "main" client channel with no name
-	connReqMu        sync.Mutex      // protects ctx, Conn, requests, and anonChans
-	ctx              context.Context // cancelled when the connection is closed
-	ctxCancel        func(error)     // called when the connection is closed
-	conn             Conn            // WebSocket connection; set `nil` on close
-	requestID        int             // auto-incrementing request ID
-	outboundRequests map[int]outboundRequest
-	anonChans        map[int]*AnonymousChannel
-	inboundCancelsMu sync.Mutex
-	inboundCancels   map[int]func(error) // cancel funcs for inbound requests
-	handlersMu       sync.Mutex          // protects handlers and handlersOnce
-	handlers         map[handlerName]any
-	handlersOnce     map[handlerName]any
-	dataMu           sync.Mutex
-	data             map[string]any
-	server           *Server // server associated with the Client
+	ClientChannel             // the "main" client channel with no name
+	connMu        sync.Mutex  // protects conn
+	conn          *connection // current connection; nil if not connected
+	handlersMu    sync.Mutex  // protects handlers and handlersOnce
+	handlers      map[handlerName]any
+	handlersOnce  map[handlerName]any
+	dataMu        sync.Mutex
+	data          map[string]any
+	server        *Server // server associated with the Client
 }
 
 // NewClient creates a new Client not associated with any Server. Register
@@ -69,13 +62,10 @@ func NewClient(conn Conn) *Client {
 	// Create client
 	c := &Client{
 		// ClientChannel is set below
-		// ctx, ctxCancel, and conn are assigned in Bind method
-		outboundRequests: make(map[int]outboundRequest),
-		anonChans:        make(map[int]*AnonymousChannel),
-		inboundCancels:   make(map[int]func(error)),
-		handlers:         make(map[handlerName]any),
-		handlersOnce:     make(map[handlerName]any),
-		data:             make(map[string]any),
+		// conn is assigned in Bind method
+		handlers:     make(map[handlerName]any),
+		handlersOnce: make(map[handlerName]any),
+		data:         make(map[string]any),
 		// server is set only by Server.Accept
 	}
 	// Set channel reference back to client, so channel methods work properly
@@ -96,6 +86,8 @@ func NewClient(conn Conn) *Client {
 // If the Client already has an active connection, it is closed with
 // StatusGoingAway before the new connection is attached, and any pending
 // outbound requests are cancelled.
+//
+// Bind(nil) is the same as Close(StatusNormalClosure, "").
 //
 // Bind fires the "open"/"connect" event handlers synchronously before
 // returning. This guarantees that any handlers registered inside the "open"
@@ -120,45 +112,29 @@ func NewClient(conn Conn) *Client {
 //		}
 //	})
 func (c *Client) Bind(conn Conn) {
-	c.connReqMu.Lock()
-	oldConn := c.conn
-	c.conn = conn
-	// Cancel the old context, so the old readMessages goroutine exits silently.
-	if c.ctxCancel != nil {
-		c.ctxCancel(errRebound)
+	if conn == nil {
+		_ = c.Close(StatusNormalClosure, "")
+		return
 	}
-
-	// Abort any pending outbound requests; their responses will never arrive
-	// on the new connection.
-	for _, req := range c.outboundRequests {
-		req.respCh <- messageResponse{nil, errRebound}
-		close(req.respCh)
+	newConn := newConnection(c, conn)
+	c.connMu.Lock()
+	old := c.conn
+	// Close the old connection in the same critical section that replaces it.
+	// Otherwise, for a moment c.conn would be newConn while old is still open,
+	// and:
+	//   - closeConn(old) would assume old is still current (it is not closed)
+	//     and set c.conn to nil, detaching newConn
+	//   - a handler still running on old could pass its context to Emit or
+	//     Request and write to newConn, because that context is not cancelled
+	//     yet
+	if old != nil {
+		old.close(errRebound)
 	}
-	clear(c.outboundRequests)
-
-	// Create a context that is cancelled when the connection is closed.
-	// I know it is generally frowned upon to store the Context in a struct, but
-	// we are using it as a signal to cancel readMessages and for request
-	// cancellation.
-	c.ctx, c.ctxCancel = context.WithCancelCause(context.Background())
-	c.ctx = context.WithValue(c.ctx, clientKey{}, c)
-	prevAnonChans := c.anonChans
-	c.anonChans = make(map[int]*AnonymousChannel)
-	c.connReqMu.Unlock()
-
-	// Close previous connection / anonymous channels
-	if oldConn != nil {
-		_ = oldConn.Close(StatusGoingAway, errRebound.Error())
+	c.conn = newConn
+	c.connMu.Unlock()
+	if old != nil {
+		_ = old.ws.Close(StatusGoingAway, errRebound.Error())
 	}
-	c.handlersMu.Lock()
-	for _, ch := range prevAnonChans {
-		ch.mu.Lock()
-		ch.client = nil
-		ch.mu.Unlock()
-		closeHandlersForChannel("", ch.id, c.handlers, c.handlersOnce)
-		ch.ctxCancel(errRebound)
-	}
-	c.handlersMu.Unlock()
 
 	// Fire "open" handlers synchronously before launching readMessages so that
 	// any handlers registered inside the "open" callback are in place before
@@ -167,7 +143,7 @@ func (c *Client) Bind(conn Conn) {
 	if c.server != nil {
 		c.server.emitOpen(c)
 	}
-	go c.readMessages()
+	go c.readMessages(newConn)
 }
 
 // Close closes the active connection, aborts pending requets, and fires the
@@ -187,6 +163,31 @@ func (c *Client) close(
 	userClosed bool,
 	serverClosing bool,
 ) error {
+	c.connMu.Lock()
+	conn := c.conn
+	c.connMu.Unlock()
+	return c.closeConn(conn, status, reason, userClosed, serverClosing)
+}
+
+// closeConn closes conn and fires the "close" event handlers. Nothing is done
+// if conn was already closed, which includes being replaced by Bind.
+func (c *Client) closeConn(
+	conn *connection,
+	status StatusCode,
+	reason string,
+	userClosed bool,
+	serverClosing bool,
+) error {
+	c.connMu.Lock()
+	if conn == nil || !conn.close(errClosed) {
+		c.connMu.Unlock()
+		return nil
+	}
+	// conn is the Client's connection: Bind closes a connection before
+	// replacing it
+	c.conn = nil
+	c.connMu.Unlock()
+
 	// Note: Server.Close sets userClosed to false
 	if !serverClosing && c.server != nil {
 		c.server.clientsMu.Lock()
@@ -194,44 +195,25 @@ func (c *Client) close(
 		c.server.clientsMu.Unlock()
 	}
 
-	// Get active connection
-	c.connReqMu.Lock()
-	conn := c.conn
-	if conn == nil {
-		c.connReqMu.Unlock()
-		// Connection was already closed
-		return nil
-	}
-	// Cancel context and clear c.conn to indicate connection is closed
-	c.ctxCancel(fmt.Errorf("client closed (status: %v)", status))
-	c.conn = nil
-	// Abort all pending outbound requests for this client.
-	for _, req := range c.outboundRequests {
-		req.respCh <- messageResponse{nil, errClosed}
-		close(req.respCh)
-	}
-	clear(c.outboundRequests)
-	anonChans := c.anonChans
-	c.anonChans = make(map[int]*AnonymousChannel)
-	c.connReqMu.Unlock()
-
-	// Close all anonymous channels
-	c.handlersMu.Lock()
-	for _, ch := range anonChans {
-		ch.mu.Lock()
-		ch.client = nil
-		ch.mu.Unlock()
-		closeHandlersForChannel("", ch.id, c.handlers, c.handlersOnce)
-		ch.ctxCancel(errClosed)
-	}
-	c.handlersMu.Unlock()
-
 	// Emit "close" events and close the connection
 	c.emitClose(status, reason, userClosed)
 	if c.server != nil {
 		c.server.emitClose(c, status, reason, userClosed)
 	}
-	return conn.Close(status, reason)
+	return conn.ws.Close(status, reason)
+}
+
+// fail emits err and closes conn, unless conn was already closed or replaced
+// by Bind.
+func (c *Client) fail(conn *connection, err error) {
+	if conn.ctx.Err() != nil {
+		return
+	}
+	c.emitError(err)
+	if c.server != nil {
+		c.server.emitError(c, err)
+	}
+	c.closeConn(conn, StatusInternalError, err.Error(), false, false)
 }
 
 // Get returns the value stored under key in the client's data map. The data
@@ -262,257 +244,47 @@ func (c *Client) Of(name string) *ClientChannel {
 	}
 }
 
-// sendReject sends a reject / error response to a request
-func (c *Client) sendReject(
-	ctx context.Context, requestID *int, err error,
-) error {
-	if requestID == nil {
-		return fmt.Errorf("requestID is required")
-	} else if err == nil {
-		return fmt.Errorf("error is required")
-	}
-	c.connReqMu.Lock()
-	conn := c.conn
-	c.connReqMu.Unlock()
-	if conn == nil {
-		return nil // ignore message if connection is closed
-	}
-	return conn.WriteMessage(ctx, &Message{
-		RequestID: requestID,
-		// Write as JS error
-		ResponseJSError: true,
-		ResponseError: map[string]any{
-			"message": err.Error(),
-		},
-	})
-}
-
-// sendCancel sends a cancellation signal for a request and removes it from
-// outboundRequests.
-func (c *Client) sendCancel(
-	ctx context.Context,
-	requestID *int,
-	reason error,
-) error {
-	if reason == nil {
-		reason = errors.New("Request aborted")
-	}
-	c.connReqMu.Lock()
-	_, ok := c.outboundRequests[*requestID]
-	delete(c.outboundRequests, *requestID)
-	conn := c.conn
-	c.connReqMu.Unlock()
-	if !ok || conn == nil {
-		// request complete or connection closed
-		return nil
-	}
-	return conn.WriteMessage(ctx, &Message{
-		RequestID: requestID,
-		// Write as JS error
-		ResponseJSError: true,
-		CancelReason: map[string]any{
-			"message": reason.Error(),
-		},
-	})
-}
-
-// sendAnonCancel sends an anonymous channel abort message to the client and
-// closes the anonymous channel.
-func (c *Client) sendAnonCancel(
-	ctx context.Context, chanID int, reason error,
-) error {
-	if reason == nil {
-		reason = context.Canceled
-	}
-	c.connReqMu.Lock()
-	ch := c.anonChans[chanID]
-	conn := c.conn
-	c.connReqMu.Unlock()
-	if ch != nil {
-		// Defer closing channel; otherwise `ctx` can be cancelled when writing
-		// cancellation message
-		defer ch.closeWithCause(reason)
-	}
-	if conn == nil {
-		return errClosed
-	}
-	return conn.WriteMessage(ctx, &Message{
-		AnonymousChannel: chanID,
-		// Write as JS error
-		ResponseJSError: true,
-		CancelReason: map[string]any{
-			"message": reason.Error(),
-		},
-	})
-}
-
-// sendResolve sends a resolve / data response to a request
-func (c *Client) sendResolve(
-	ctx context.Context, requestID *int, data any,
-) error {
-	if requestID == nil {
-		return fmt.Errorf("requestID is required")
-	}
-	c.connReqMu.Lock()
-	conn := c.conn
-	c.connReqMu.Unlock()
-	if conn == nil {
-		return nil // ignore message if connection is closed
-	}
-	return conn.WriteMessage(ctx, &Message{
-		RequestID:    requestID,
-		ResponseData: data,
-	})
-}
-
-// sendResolveAnon sends an anonymous channel creation response {i, h:1} to
-// the client. The channel ID is inferred from i on the remote end.
-func (c *Client) sendResolveAnon(ctx context.Context, requestID *int) error {
-	c.connReqMu.Lock()
-	conn := c.conn
-	c.connReqMu.Unlock()
-	if conn == nil {
-		return nil
-	}
-	return conn.WriteMessage(ctx, &Message{
-		RequestID:        requestID,
-		AnonymousChannel: 1, // send truthy value
-	})
-}
-
-// sendEvent sends an event to the client
+// sendEvent sends an event on the named channel of the current connection.
 func (c *Client) sendEvent(
-	ctx context.Context, channel string, anonID int, arguments ...any,
+	ctx context.Context, channel string, arguments ...any,
 ) error {
-	c.connReqMu.Lock()
+	c.connMu.Lock()
 	conn := c.conn
-	c.connReqMu.Unlock()
+	c.connMu.Unlock()
 	if conn == nil {
 		return errClosed
 	}
-	// Encode arguments as JSON
-	jsonArgs := make([]json.RawMessage, len(arguments))
-	for i, arg := range arguments {
-		buf, err := json.Marshal(arg)
-		if err != nil {
-			return err
-		}
-		jsonArgs[i] = buf
-	}
-	// Send event to client
-	msg := &Message{Arguments: jsonArgs}
-	if anonID != 0 {
-		msg.AnonymousChannel = anonID
-	} else {
-		msg.Channel = channel
-	}
-	return conn.WriteMessage(ctx, msg)
+	return conn.sendEvent(ctx, channel, 0, arguments...)
 }
 
-// sendRequest sends a request to the client and returns the response
+// sendRequest sends a request on the named channel of the current connection
+// and returns the response.
 func (c *Client) sendRequest(
-	ctx context.Context, channel string, anonID int, arguments ...any,
+	ctx context.Context, channel string, arguments ...any,
 ) (any, error) {
-	c.connReqMu.Lock()
+	c.connMu.Lock()
 	conn := c.conn
-	ctxClient := c.ctx
+	c.connMu.Unlock()
 	if conn == nil {
-		c.connReqMu.Unlock()
 		return nil, errClosed
 	}
-
-	// Create channel for message response
-	respCh := make(chan messageResponse, 1)
-	// Add channel to client's pending requests and get unique request ID
-	c.requestID++
-	requestID := c.requestID
-	if _, ok := c.outboundRequests[requestID]; ok {
-		// should never happen
-		c.connReqMu.Unlock()
-		return nil, fmt.Errorf("request ID %d already in use", requestID)
-	} else {
-		c.outboundRequests[requestID] = outboundRequest{respCh: respCh, ctx: ctx}
-		c.connReqMu.Unlock()
-	}
-
-	// Encode arguments as JSON. If encoding fails, remove the request from the
-	// pending requests.
-	jsonArgs := make([]json.RawMessage, len(arguments))
-	for i, arg := range arguments {
-		buf, err := json.Marshal(arg)
-		if err != nil {
-			c.connReqMu.Lock()
-			delete(c.outboundRequests, requestID)
-			c.connReqMu.Unlock()
-			return nil, err
-		}
-		jsonArgs[i] = buf
-	}
-
-	// Send request to client
-	msg := &Message{Arguments: jsonArgs, RequestID: &requestID}
-	if anonID != 0 {
-		msg.AnonymousChannel = anonID
-	} else {
-		msg.Channel = channel
-	}
-	err := conn.WriteMessage(ctx, msg)
-	if err != nil {
-		c.connReqMu.Lock()
-		delete(c.outboundRequests, requestID)
-		c.connReqMu.Unlock()
-		return nil, fmt.Errorf("sending request: %w", err)
-	}
-
-	// Wait for response
-	select {
-	case resp, ok := <-respCh:
-		if !ok {
-			return nil, fmt.Errorf("response channel closed unexpectedly")
-		}
-		return resp.Data, resp.Error
-	case <-ctxClient.Done():
-		return nil, fmt.Errorf(
-			"awaiting response: %w", context.Cause(ctxClient),
-		)
-	case <-ctx.Done():
-		cancelCause := context.Cause(ctx)
-		_ = c.sendCancel(ctxClient, &requestID, cancelCause)
-		return nil, fmt.Errorf("awaiting response: %w", cancelCause)
-	}
+	return conn.sendRequest(ctx, channel, 0, arguments...)
 }
 
-// readMessages reads messages from the client connection and handles them.
-// Cancel the context to stop reading messages
-func (c *Client) readMessages() {
-	// Read messages from the client connection
-	c.connReqMu.Lock()
-	conn := c.conn
-	ctx := c.ctx
-	c.connReqMu.Unlock()
-	if conn == nil {
-		// Connection was closed before readMessages had a chance to start.
-		return
-	}
+// readMessages reads messages from conn and handles them until conn is closed.
+func (c *Client) readMessages(conn *connection) {
 	for {
 		var msg Message
-		err := conn.ReadMessage(ctx, &msg)
-		// If the context is cancelled
-		if ctx.Err() != nil {
-			// Connection was lost; exit silently
+		err := conn.ws.ReadMessage(conn.ctx, &msg)
+		if conn.ctx.Err() != nil {
+			// Connection was closed or replaced by Bind; exit silently
 			return
 		} else if isDecodeError(err) {
 			// Silently ignore malformed (e.g. non-JSON) messages, like the
 			// ws-wrapper JavaScript library does
 			continue
 		} else if err != nil {
-			// Emit error and close connection
-			err = fmt.Errorf("read message: %w", err)
-			c.emitError(err)
-			if c.server != nil {
-				c.server.emitError(c, err)
-			}
-			c.close(StatusInternalError, err.Error(), false, false)
+			c.fail(conn, fmt.Errorf("read message: %w", err))
 			return
 		}
 
@@ -524,20 +296,17 @@ func (c *Client) readMessages() {
 			close(msg.processed)
 			continue // ignore message
 		}
+		// "message" handlers, or Bind on another goroutine, may have closed or
+		// replaced conn since it was read; its requests and channels are gone
+		if conn.ctx.Err() != nil {
+			close(msg.processed)
+			return
+		}
 
 		// Note: handleMessage will close `msg.processed`
-		err = c.handleMessage(ctx, msg)
-		if ctx.Err() != nil {
-			// Connection was lost; exit silently
-			return
-		} else if err != nil {
-			// Emit error and close connection
-			err = fmt.Errorf("handle message: %w", err)
-			c.emitError(err)
-			if c.server != nil {
-				c.server.emitError(c, err)
-			}
-			c.close(StatusInternalError, err.Error(), false, false)
+		err = c.handleMessage(conn, msg)
+		if err != nil {
+			c.fail(conn, fmt.Errorf("handle message: %w", err))
 			return
 		}
 	}
@@ -618,13 +387,13 @@ func (c *Client) emitClose(s StatusCode, reason string, userClosed bool) bool {
 	)
 }
 
-// handleMessage processes an inbound message for this client. Returns an error
-// if there was an error sending the response to the client.
-func (c *Client) handleMessage(ctx context.Context, msg Message) error {
+// handleMessage processes a message received on conn. Returns an error if there
+// was an error sending the response to the client.
+func (c *Client) handleMessage(conn *connection, msg Message) error {
 	// Get message event name if any
 	eventName := msg.EventName()
 	if eventName != "" {
-		return c.handleEvent(ctx, msg, eventName)
+		return c.handleEvent(conn, msg, eventName)
 	}
 	// defer close(msg.processed) cannot go to the top of this function because
 	// handleEvent creates a goroutine that is responsible for closing
@@ -633,10 +402,7 @@ func (c *Client) handleMessage(ctx context.Context, msg Message) error {
 
 	// Inbound anonymous channel abort: {h, x} (no RequestID needed)
 	if msg.AnonymousChannel != 0 && msg.CancelReason != nil {
-		c.connReqMu.Lock()
-		ch := c.anonChans[msg.AnonymousChannel]
-		c.connReqMu.Unlock()
-		if ch != nil {
+		if ch := conn.anonChan(msg.AnonymousChannel); ch != nil {
 			ch.closeWithCause(msg.CancelCause())
 		}
 		return nil
@@ -650,17 +416,17 @@ func (c *Client) handleMessage(ctx context.Context, msg Message) error {
 	// Anonymous channel creation response: {i, h} (no Arguments; CancelReason
 	// was handled above so it is nil here)
 	if msg.AnonymousChannel != 0 {
-		c.connReqMu.Lock()
-		req, ok := c.outboundRequests[*msg.RequestID]
+		conn.mu.Lock()
+		req, ok := conn.outbound[*msg.RequestID]
 		var anon *AnonymousChannel
 		if ok {
 			chanID := *msg.RequestID
-			anon = newAnonymousChannel(ctx, req.ctx, chanID, c)
+			anon = newAnonymousChannel(conn, req.ctx, chanID, c)
 			anon.ready = true // requestor receives a ready channel
-			delete(c.outboundRequests, *msg.RequestID)
-			c.anonChans[chanID] = anon
+			delete(conn.outbound, *msg.RequestID)
+			conn.anonChans[chanID] = anon
 		}
-		c.connReqMu.Unlock()
+		conn.mu.Unlock()
 		if !ok {
 			return nil // ignore message with invalid request ID
 		}
@@ -671,25 +437,14 @@ func (c *Client) handleMessage(ctx context.Context, msg Message) error {
 
 	// Handle request cancellation message (ws-wrapper v4)
 	if msg.CancelReason != nil {
-		c.inboundCancelsMu.Lock()
-		cancel, ok := c.inboundCancels[*msg.RequestID]
-		if ok {
-			delete(c.inboundCancels, *msg.RequestID)
-		}
-		c.inboundCancelsMu.Unlock()
-		if ok {
+		if cancel, ok := conn.takeInbound(*msg.RequestID); ok {
 			cancel(msg.CancelCause())
 		}
 		return nil
 	}
 
 	// Get outbound request handler
-	c.connReqMu.Lock()
-	req, ok := c.outboundRequests[*msg.RequestID]
-	if ok {
-		delete(c.outboundRequests, *msg.RequestID)
-	}
-	c.connReqMu.Unlock()
+	req, ok := conn.takeRequest(*msg.RequestID)
 	if !ok {
 		return nil // ignore message with invalid request ID
 	}
@@ -702,9 +457,10 @@ func (c *Client) handleMessage(ctx context.Context, msg Message) error {
 	return nil
 }
 
-// handleEvent handles an inbound event or request on any channel.
+// handleEvent handles an inbound event or request received on conn on any
+// channel.
 func (c *Client) handleEvent(
-	ctx context.Context, msg Message, eventName string,
+	conn *connection, msg Message, eventName string,
 ) error {
 	// Reserved events on the main channel are emitted locally and must never be
 	// received from the remote end; otherwise, the lookup below would find (and
@@ -713,7 +469,7 @@ func (c *Client) handleEvent(
 		IsReservedEvent(eventName) {
 		defer close(msg.processed)
 		if msg.RequestID != nil {
-			return c.sendReject(ctx, msg.RequestID, fmt.Errorf(
+			return conn.sendReject(msg.RequestID, fmt.Errorf(
 				"cannot receive reserved event %q on main channel", eventName,
 			))
 		}
@@ -721,27 +477,25 @@ func (c *Client) handleEvent(
 	}
 
 	// For anonymous channels, verify the channel exists; send abort if not.
+	var anon *AnonymousChannel
 	if anonID := msg.AnonymousChannel; anonID != 0 {
-		c.connReqMu.Lock()
-		_, ok := c.anonChans[anonID]
-		c.connReqMu.Unlock()
-		if !ok {
+		anon = conn.anonChan(anonID)
+		if anon == nil {
 			defer close(msg.processed)
 			err := fmt.Errorf("anonymous channel %d not found", anonID)
-			_ = c.sendAnonCancel(ctx, anonID, err)
+			_ = conn.sendAnonCancel(conn.ctx, anonID, err)
 			if msg.RequestID != nil {
-				return c.sendReject(ctx, msg.RequestID, err)
+				return conn.sendReject(msg.RequestID, err)
 			}
 			return nil
 		}
 	}
 
-	// Look up handler (client-specific first). For anonymous channels
-	// msg.AnonymousChannel is a positive numeric ID, and the Channel field is
-	// empty.
+	// Look up handler (client-specific first). Anonymous channel handlers are
+	// keyed by the channel itself, and the Channel field is empty.
 	handlerID := handlerName{
 		Channel:          msg.Channel,
-		AnonymousChannel: msg.AnonymousChannel,
+		AnonymousChannel: anon,
 		Event:            eventName,
 	}
 	c.handlersMu.Lock()
@@ -761,7 +515,7 @@ func (c *Client) handleEvent(
 		c.server.handlersMu.Lock()
 		handlerCtxFunc = c.server.handlerCtxFunc
 		middleware = c.server.middleware
-		if msg.AnonymousChannel == 0 && handler == nil {
+		if anon == nil && handler == nil {
 			handler, ok = c.server.handlersOnce[handlerID]
 			if ok {
 				delete(c.server.handlersOnce, handlerID)
@@ -784,7 +538,7 @@ func (c *Client) handleEvent(
 		if middleware == nil {
 			defer close(msg.processed)
 			if msg.RequestID != nil {
-				return c.sendReject(ctx, msg.RequestID, errNoHandler)
+				return conn.sendReject(msg.RequestID, errNoHandler)
 			}
 			return nil
 		}
@@ -792,10 +546,10 @@ func (c *Client) handleEvent(
 
 	// Wrap context for handler execution
 	handlerChanName := msg.Channel
-	if msg.AnonymousChannel != 0 {
-		handlerChanName = strconv.Itoa(msg.AnonymousChannel)
+	if anon != nil {
+		handlerChanName = strconv.Itoa(anon.id)
 	}
-	handlerCtx := ctx
+	handlerCtx := conn.ctx
 	if handlerCtxFunc != nil {
 		handlerCtx = handlerCtxFunc(handlerCtx, handlerChanName, eventName)
 	}
@@ -805,9 +559,7 @@ func (c *Client) handleEvent(
 	var anonChan *AnonymousChannel
 	if msg.RequestID != nil {
 		handlerCtx, cancel = context.WithCancelCause(handlerCtx)
-		c.inboundCancelsMu.Lock()
-		c.inboundCancels[*msg.RequestID] = cancel
-		c.inboundCancelsMu.Unlock()
+		conn.addInbound(*msg.RequestID, cancel)
 
 		handlerCtx = context.WithValue(
 			handlerCtx, anonChannelKey{}, func() *AnonymousChannel {
@@ -815,7 +567,7 @@ func (c *Client) handleEvent(
 					// Inbound anonymous channels are not tied to a request
 					// context, so pass context.Background() as reqCtx.
 					anonChan = newAnonymousChannel(
-						ctx, context.Background(), *msg.RequestID, c,
+						conn, context.Background(), *msg.RequestID, c,
 					)
 				}
 				return anonChan
@@ -864,9 +616,7 @@ func (c *Client) handleEvent(
 		}
 
 		// Clean up inbound cancellation
-		c.inboundCancelsMu.Lock()
-		delete(c.inboundCancels, *msg.RequestID)
-		c.inboundCancelsMu.Unlock()
+		conn.takeInbound(*msg.RequestID)
 
 		// Handle request response: check the handler error first, then decide
 		// whether the handler returned the factory anonymous channel.
@@ -880,32 +630,27 @@ func (c *Client) handleEvent(
 				anonChan.closeWithCause(context.Canceled)
 			}
 			// Send error response
-			sendErr = c.sendReject(ctx, msg.RequestID, err)
+			sendErr = conn.sendReject(msg.RequestID, err)
 		} else if anonChan != nil && result == anonChan {
 			// Handler returned the anonymous channel; register and notify
-			c.connReqMu.Lock()
-			c.anonChans[*msg.RequestID] = anonChan
-			c.connReqMu.Unlock()
-			anonChan.mu.Lock()
-			sendErr = c.sendResolveAnon(ctx, msg.RequestID)
-			anonChan.ready = sendErr == nil
-			anonChan.mu.Unlock()
+			if conn.addAnon(anonChan) {
+				anonChan.mu.Lock()
+				sendErr = conn.sendResolveAnon(msg.RequestID)
+				anonChan.ready = sendErr == nil
+				anonChan.mu.Unlock()
+			} else {
+				anonChan.closeWithCause(context.Canceled)
+			}
 		} else {
 			// Clean up the anonymous channel if one was created
 			if anonChan != nil {
 				anonChan.closeWithCause(context.Canceled)
 			}
 			// Send data response
-			sendErr = c.sendResolve(ctx, msg.RequestID, result)
+			sendErr = conn.sendResolve(msg.RequestID, result)
 		}
 		if sendErr != nil {
-			// Emit error and close client
-			sendErr = fmt.Errorf("responding to request: %w", sendErr)
-			c.emitError(sendErr)
-			if c.server != nil {
-				c.server.emitError(c, sendErr)
-			}
-			c.close(StatusInternalError, sendErr.Error(), false, false)
+			c.fail(conn, fmt.Errorf("responding to request: %w", sendErr))
 		}
 	}()
 	return nil

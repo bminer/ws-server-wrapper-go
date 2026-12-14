@@ -52,9 +52,19 @@ Current ws-wrapper compatibility: **v4.3**.
 - The adapter modules now require `ws-server-wrapper-go` v1.7.0 instead of the
   nonexistent v0.0.0, so `go get` works for an adapter even when the main module
   has not been added first.
+- Work from a previous connection could affect the connection attached by
+  `Client.Bind`. A request still being handled could send its response on the
+  new connection or close it (also through `Emit` or `Request` called with the
+  request's context), and a message read just before `Bind` could cancel
+  requests, close anonymous channels, or reach handlers on the new connection.
+  Requests, responses, and anonymous channels now stay with the connection they
+  belong to, and `Emit` and `Request` send nothing if their context is already
+  done.
 - A request whose arguments could not be encoded as JSON was left pending until
   the connection closed.
 - A connection accepted while `Server.Close` was running could be left open.
+- `Client.Bind(nil)` panicked. It now closes the Client like
+  `Close(StatusNormalClosure, "")`.
 - The `ClientChannel.On` documentation now describes how arguments are decoded
   from JSON; added documentation for `"open"`/`"connect"` events.
 

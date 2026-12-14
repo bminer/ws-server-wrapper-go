@@ -21,26 +21,27 @@ var errNotReady = errors.New("anonymous channel not yet ready")
 // including inside the handler before the channel is returned.
 type AnonymousChannel struct {
 	id        int
-	mu        sync.Mutex // protects client and ready
-	client    *Client
-	ready     bool // set once the creation response sent to the requestor
+	conn      *connection // the connection the channel belongs to
+	mu        sync.Mutex  // protects client and ready
+	client    *Client     // nil once the channel is closed
+	ready     bool        // set once the creation response sent to the requestor
 	ctx       context.Context
 	ctxCancel context.CancelCauseFunc
 }
 
-// newAnonymousChannel creates an AnonymousChannel with the given ID and client.
-// The channel's context is derived from ctx. Pass the client connection context
-// so the channel stays alive as long as the connection is open; when the
-// connection closes, closeWithCause is called explicitly via ch.ctxCancel.
+// newAnonymousChannel creates an AnonymousChannel with the given ID on conn, a
+// connection of client c. The channel's context is derived from the
+// connection's, so it is cancelled when the connection is closed.
 func newAnonymousChannel(
-	ctx context.Context,
+	conn *connection,
 	reqCtx context.Context,
 	id int,
 	c *Client,
 ) *AnonymousChannel {
-	ctx, ctxCancel := context.WithCancelCause(ctx)
+	ctx, ctxCancel := context.WithCancelCause(conn.ctx)
 	anon := &AnonymousChannel{
 		id:     id,
+		conn:   conn,
 		client: c,
 		ctx:    ctx,
 	}
@@ -59,12 +60,13 @@ func newAnonymousChannel(
 // On adds an event handler for the specified event on this anonymous channel.
 // See ClientChannel.On for handler signature details.
 func (ch *AnonymousChannel) On(eventName string, handler any) *AnonymousChannel {
+	// ch.mu is held while registering, so closeWithCause cannot remove the
+	// channel's handlers before this one is in place
 	ch.mu.Lock()
-	c := ch.client
-	ch.mu.Unlock()
-	if c != nil {
-		key := handlerName{AnonymousChannel: ch.id, Event: eventName}
-		registerClientHandler(c, key, handler, false)
+	defer ch.mu.Unlock()
+	if ch.client != nil {
+		key := handlerName{AnonymousChannel: ch, Event: eventName}
+		registerClientHandler(ch.client, key, handler, false)
 	}
 	return ch
 }
@@ -72,12 +74,12 @@ func (ch *AnonymousChannel) On(eventName string, handler any) *AnonymousChannel 
 // Once adds a one-time event handler for the specified event on this anonymous
 // channel. See ClientChannel.On for handler signature details.
 func (ch *AnonymousChannel) Once(eventName string, handler any) *AnonymousChannel {
+	// ch.mu is held while registering; see On
 	ch.mu.Lock()
-	c := ch.client
-	ch.mu.Unlock()
-	if c != nil {
-		key := handlerName{AnonymousChannel: ch.id, Event: eventName}
-		registerClientHandler(c, key, handler, true)
+	defer ch.mu.Unlock()
+	if ch.client != nil {
+		key := handlerName{AnonymousChannel: ch, Event: eventName}
+		registerClientHandler(ch.client, key, handler, true)
 	}
 	return ch
 }
@@ -101,7 +103,7 @@ func (ch *AnonymousChannel) Emit(ctx context.Context, arguments ...any) error {
 	if err != nil {
 		return err
 	}
-	return c.sendEvent(ctx, "", ch.id, arguments...)
+	return ch.conn.sendEvent(ctx, "", ch.id, arguments...)
 }
 
 // Request sends a request on this anonymous channel and returns the response.
@@ -125,7 +127,7 @@ func (ch *AnonymousChannel) Request(
 	if err != nil {
 		return nil, err
 	}
-	return c.sendRequest(ctx, "", ch.id, arguments...)
+	return ch.conn.sendRequest(ctx, "", ch.id, arguments...)
 }
 
 // Close removes all event handlers for this anonymous channel and cancels its
@@ -148,27 +150,31 @@ func (ch *AnonymousChannel) closeWithCause(cause error) {
 	}
 	ch.client = nil
 	ch.mu.Unlock()
-	c.handlersMu.Lock()
-	closeHandlersForChannel("", ch.id, c.handlers, c.handlersOnce)
-	c.handlersMu.Unlock()
 
+	c.handlersMu.Lock()
+	closeHandlersForChannel("", ch, c.handlers, c.handlersOnce)
+	c.handlersMu.Unlock()
+	ch.conn.mu.Lock()
+	delete(ch.conn.anonChans, ch.id)
+	ch.conn.mu.Unlock()
 	ch.ctxCancel(cause)
-	c.connReqMu.Lock()
-	delete(c.anonChans, ch.id)
-	c.connReqMu.Unlock()
 }
 
 // Abort sends an abort message to the remote end with the provided reason and
 // closes this anonymous channel. If err is nil, it defaults to
 // context.Canceled.
 func (ch *AnonymousChannel) Abort(err error) error {
+	if err == nil {
+		err = context.Canceled
+	}
 	ch.mu.Lock()
 	c := ch.client
 	ch.mu.Unlock()
 	if c == nil {
 		return nil // already closed
 	}
-	return c.sendAnonCancel(ch.ctx, ch.id, err)
+	defer ch.closeWithCause(err)
+	return ch.conn.sendAnonCancel(ch.ctx, ch.id, err)
 }
 
 // Context returns a context that is cancelled when this anonymous channel is

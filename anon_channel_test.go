@@ -184,7 +184,7 @@ func TestHandlerCreatesAnonChannelButReturnsNil(t *testing.T) {
 
 	// The registered 'data' event handler must have been removed.
 	capturedClient.handlersMu.Lock()
-	key := handlerName{AnonymousChannel: reqID, Event: "data"}
+	key := handlerName{AnonymousChannel: capturedCh, Event: "data"}
 	_, found := capturedClient.handlers[key]
 	capturedClient.handlersMu.Unlock()
 	if found {
@@ -769,7 +769,7 @@ func TestConnectionCloseAbortsAnonChannels(t *testing.T) {
 // ── Unknown anonymous channel traffic ────────────────────────────────────────
 
 // TestUnknownAnonChannelEventSendsCancel verifies that traffic on an unknown
-// anonymous channel triggers a sendAnonCancel message.
+// anonymous channel triggers an anonymous channel abort message.
 func TestUnknownAnonChannelEventSendsCancel(t *testing.T) {
 	server := NewServer()
 	conn := newMockConn()
